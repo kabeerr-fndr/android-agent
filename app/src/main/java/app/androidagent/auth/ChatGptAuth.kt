@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.util.Base64
+import android.util.Log
 import app.androidagent.store.SecurePrefs
 import org.json.JSONObject
 import java.io.IOException
@@ -64,6 +65,7 @@ class ChatGptAuth(context: Context) {
 
         val socket = openLoopback() ?: return onDone("Could not open a local port for sign-in.")
         server = socket
+        SignInService.start(app)
         val redirectUri = "http://127.0.0.1:${socket.localPort}/auth/callback"
         val savedClientId = prefs.getString(K_CLIENT_ID, null)
 
@@ -91,6 +93,7 @@ class ChatGptAuth(context: Context) {
                         val requestLine = c.getInputStream().bufferedReader().readLine() ?: return@use
                         val target = requestLine.split(" ").getOrNull(1) ?: return@use
                         val uri = Uri.parse("http://127.0.0.1$target")
+                        Log.i(TAG, "Loopback request: ${uri.path} params=${uri.queryParameterNames}")
                         if (uri.path != "/auth/callback") {
                             respond(c.getOutputStream(), 404, "Not found")
                             return@use
@@ -108,6 +111,7 @@ class ChatGptAuth(context: Context) {
                                 }
                             }
                         }
+                        Log.i(TAG, "Sign-in result: ${result ?: "ok"}")
                         respond(c.getOutputStream(), 200, if (result == null) "Signed in. You can return to Android Agent." else result)
                         stopServer()
                         onDone(result)
@@ -115,6 +119,7 @@ class ChatGptAuth(context: Context) {
                     }
                 }
             } catch (e: IOException) {
+                Log.w(TAG, "Loopback listener stopped", e)
                 if (server != null) onDone("Sign-in stopped: ${e.message}")
             } finally {
                 stopServer()
@@ -124,6 +129,7 @@ class ChatGptAuth(context: Context) {
         val url = Uri.parse(AUTHORIZE_URL).buildUpon().apply {
             params.forEach { (k, v) -> appendQueryParameter(k, v) }
         }.build()
+        Log.i(TAG, "Listening on $redirectUri")
         app.startActivity(Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
@@ -141,9 +147,10 @@ class ChatGptAuth(context: Context) {
     }
 
     private fun stopServer() {
-        val s = server
+        val s = server ?: return
         server = null
-        try { s?.close() } catch (_: IOException) {}
+        try { s.close() } catch (_: IOException) {}
+        SignInService.stop(app)
     }
 
     private fun respond(out: java.io.OutputStream, code: Int, message: String) {
@@ -260,6 +267,7 @@ class ChatGptAuth(context: Context) {
     class AuthException(message: String) : Exception(message)
 
     companion object {
+        private const val TAG = "SignIn"
         const val AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize"
         const val TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/token"
         const val RESOURCE = "https://api.openai.com/v1"

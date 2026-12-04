@@ -92,6 +92,14 @@ class PhoneTools(private val context: Context, private val store: Store) {
                 .putExtra("sms_body", a.getString("body")), "Message composer opened.", expectUi = true)
         },
 
+        Tool("whatsapp_message",
+            "Send a WhatsApp message to a phone number. Opens the chat with the text filled in, and taps Send when send is true. " +
+                "Use find_contact first to get the number. Much more reliable than navigating WhatsApp by screen.",
+            params("number" to str("Phone number, with country code if known"), "text" to str("Message text"),
+                "send" to bool("true to send it, false to only fill it in"))) { a ->
+            whatsappMessage(a.getString("number"), a.getString("text"), a.getBoolean("send"))
+        },
+
         Tool("compose_email", "Open the email app with a draft filled in.",
             params("to" to str("Recipient email"), "subject" to str("Subject"), "body" to str("Body"))) { a ->
             val uri = Uri.parse("mailto:" + Uri.encode(a.getString("to")) +
@@ -230,6 +238,55 @@ class PhoneTools(private val context: Context, private val store: Store) {
         }
     }
 
+    /** Digits with country code, as WhatsApp links expect. */
+    private fun internationalDigits(number: String): String {
+        val trimmed = number.trim()
+        var digits = trimmed.filter { it.isDigit() }
+        if (trimmed.startsWith("+")) return digits
+        if (digits.startsWith("00")) return digits.drop(2)
+        val iso = (context.getSystemService(android.telephony.TelephonyManager::class.java)?.networkCountryIso
+            ?.takeIf { it.isNotBlank() } ?: java.util.Locale.getDefault().country).lowercase()
+        val code = COUNTRY_CODES[iso] ?: return digits
+        if (digits.startsWith("0")) digits = digits.drop(1)
+        return if (digits.startsWith(code) && digits.length > 10) digits else code + digits
+    }
+
+    private fun whatsappMessage(number: String, text: String, send: Boolean): ToolResult {
+        val pkg = listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull {
+            context.packageManager.getLaunchIntentForPackage(it) != null
+        } ?: return ToolResult(ActionStatus.FAILED, "WhatsApp isn't installed.")
+        val digits = internationalDigits(number)
+        val uri = Uri.parse("https://api.whatsapp.com/send?phone=$digits&text=" + Uri.encode(text))
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: ActivityNotFoundException) {
+            return ToolResult(ActionStatus.FAILED, "WhatsApp couldn't open the chat.")
+        }
+        val s = a11y ?: return ToolResult(ActionStatus.DISPATCHED,
+            "Opened the WhatsApp chat with +$digits and the message filled in. Screen control is off, so the user has to tap Send.")
+        var sendButton: android.view.accessibility.AccessibilityNodeInfo? = null
+        val deadline = System.currentTimeMillis() + 6000
+        while (System.currentTimeMillis() < deadline) {
+            s.awaitSettle(800)
+            sendButton = s.findClickable(listOf("send", "send_btn"), listOf("Send"))
+            if (sendButton != null) break
+        }
+        if (sendButton == null) {
+            return ToolResult(ActionStatus.FAILED,
+                "The WhatsApp chat didn't open as expected (it may be locked, or +$digits isn't on WhatsApp). Screen now:\n" + s.readScreen())
+        }
+        if (!send) return ToolResult(ActionStatus.VERIFIED, "WhatsApp chat with +$digits is open with the message filled in, not sent.")
+        if (!sendButton.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) {
+            return ToolResult(ActionStatus.FAILED, "Couldn't tap Send. Screen now:\n" + s.readScreen())
+        }
+        s.awaitSettle(1500)
+        val screen = s.readScreen()
+        val stillFilled = screen.contains(text.take(40)) && s.findClickable(listOf("send", "send_btn"), listOf("Send")) != null &&
+            screen.lines().any { it.contains("#entry") && it.contains(text.take(20)) }
+        return if (stillFilled) ToolResult(ActionStatus.DISPATCHED, "Tapped Send, but the text is still in the box. Screen now:\n$screen")
+        else ToolResult(ActionStatus.VERIFIED, "Sent the WhatsApp message to +$digits.")
+    }
+
     private fun findContact(name: String): ToolResult {
         if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
             return ToolResult(ActionStatus.FAILED, "Contacts permission not granted. Ask the user to allow it in the app.")
@@ -352,6 +409,11 @@ class PhoneTools(private val context: Context, private val store: Store) {
     }
 
     companion object {
+        private val COUNTRY_CODES = mapOf(
+            "in" to "91", "us" to "1", "ca" to "1", "gb" to "44", "au" to "61", "ae" to "971", "sg" to "65",
+            "de" to "49", "fr" to "33", "it" to "39", "es" to "34", "nl" to "31", "br" to "55", "id" to "62",
+            "th" to "66", "my" to "60", "pk" to "92", "bd" to "880", "np" to "977", "lk" to "94", "sa" to "966",
+        )
         const val NO_A11Y = "Screen control is off. Ask the user to turn on 'Android Agent actions' in Accessibility settings."
     }
 }

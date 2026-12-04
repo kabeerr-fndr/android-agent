@@ -1,6 +1,7 @@
 package app.androidagent.agent
 
 import android.os.Build
+import android.util.Log
 import app.androidagent.llm.ResponsesClient
 import app.androidagent.store.ActionStatus
 import app.androidagent.store.Store
@@ -38,6 +39,7 @@ class Agent(
         val taskId = UUID.randomUUID().toString()
         lastTaskId = taskId
         store.startTask(taskId, request)
+        Log.i(TAG, "request: $request")
         history += JSONObject().put("role", "user").put("content", request)
         trimHistory()
 
@@ -69,6 +71,7 @@ class Agent(
                 }
                 if (calls.isEmpty()) {
                     val final = answer.ifBlank { result.text }.ifBlank { "Done." }
+                    Log.i(TAG, "answer: $final")
                     store.finishTask(taskId, "answered")
                     listener.onAnswer(final)
                     return
@@ -85,6 +88,7 @@ class Agent(
             store.finishTask(taskId, "step_limit")
             listener.onAnswer("I stopped after $MAX_STEPS steps without finishing. Try a more specific request.")
         } catch (e: Exception) {
+            Log.w(TAG, "run failed", e)
             store.finishTask(taskId, "error: ${e.message}")
             listener.onError(e.message ?: e.toString())
         }
@@ -99,12 +103,14 @@ class Agent(
             store.logAction(taskId, name, argsText, ActionStatus.FAILED, "unknown tool", 0)
             return "Unknown tool $name."
         }
+        Log.i(TAG, "tool $name $argsText")
         listener.onStep(describe(name, argsText))
         val result = try {
             tool.run(JSONObject(argsText))
         } catch (e: Exception) {
             app.androidagent.tools.ToolResult(ActionStatus.FAILED, "Error: ${e.message}")
         }
+        Log.i(TAG, "result $name ${result.status}: ${result.output.take(300).replace('\n', ' ')}")
         store.logAction(taskId, name, argsText, result.status, result.output.lineSequence().first(),
             System.currentTimeMillis() - started)
         return "[${result.status.name.lowercase()}] ${result.output}"
@@ -159,7 +165,9 @@ class Agent(
             Now: $now.
 
             How to act:
-            - Prefer direct tools (set_alarm, set_timer, call, compose_sms, navigate, open_url, web_search, etc.) over screen control. They are faster and more reliable.
+            - Prefer direct tools (set_alarm, set_timer, call, compose_sms, whatsapp_message, navigate, open_url, web_search, etc.) over screen control. They are faster and more reliable.
+            - For WhatsApp messages always use find_contact then whatsapp_message. Only fall back to screen control if that fails.
+            - When using screen control, don't give up after one tap: check the new screen, and if it isn't what you expected, press back and try another element.
             - For anything else, use open_app, then read the screen and use tap, type_text, scroll and press. Element ids change after every screen change, so use the ids from the latest screen text.
             - Tool results start with [verified], [dispatched] or [failed]. Dispatched means Android accepted it but the effect wasn't confirmed. If something failed, try another way once, then tell the user.
             - Before sending a message or email, placing a call, deleting anything, buying anything or changing an account, say exactly what you'll do and ask the user to confirm, unless their request already clearly told you to do that exact thing.
@@ -176,6 +184,7 @@ class Agent(
     }
 
     companion object {
+        private const val TAG = "Agent"
         private const val MAX_STEPS = 25
         private const val MAX_HISTORY_ITEMS = 60
     }

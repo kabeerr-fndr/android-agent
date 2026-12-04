@@ -46,25 +46,48 @@ class AgentAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() = Unit
 
-    /** Text snapshot of the active window with numbered elements the model can act on. */
+    /**
+     * Text snapshot of the active window. Only elements you can act on get an [id]; their label includes the
+     * text inside them, so a list row shows up once with its contents. Plain text outside any actionable
+     * element is listed without an id.
+     */
     @Synchronized
     fun readScreen(maxChars: Int = 7000): String {
         nodes.clear()
         val root = rootInActiveWindow ?: return "Screen unavailable (locked, or no window has focus)."
         val sb = StringBuilder("App: ${root.packageName}\n")
         var next = 1
-        fun walk(node: AccessibilityNodeInfo, depth: Int) {
-            if (sb.length > maxChars) return
-            if (!node.isVisibleToUser) return
-            val text = node.text?.toString()?.trim().orEmpty()
-            val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            val hint = node.hintText?.toString()?.trim().orEmpty()
-            val actionable = node.isClickable || node.isEditable || node.isScrollable || node.isCheckable || node.isLongClickable
-            if (actionable || text.isNotEmpty() || desc.isNotEmpty()) {
+
+        fun ownText(n: AccessibilityNodeInfo): String {
+            val text = n.text?.toString()?.trim().orEmpty()
+            val desc = n.contentDescription?.toString()?.trim().orEmpty()
+            return listOf(text, desc).filter { it.isNotEmpty() }.distinct().joinToString(" | ")
+        }
+
+        fun innerText(n: AccessibilityNodeInfo, out: MutableList<String>, depth: Int = 0) {
+            if (out.size >= 4 || depth > 6) return
+            for (i in 0 until n.childCount) {
+                val c = n.getChild(i) ?: continue
+                if (!c.isVisibleToUser) continue
+                ownText(c).takeIf { it.isNotEmpty() }?.let { out += it }
+                if (!c.isClickable) innerText(c, out, depth + 1)
+            }
+        }
+
+        fun walk(node: AccessibilityNodeInfo, depth: Int, insideActionable: Boolean) {
+            if (sb.length > maxChars || !node.isVisibleToUser) return
+            val actionable = node.isClickable || node.isEditable || node.isScrollable || node.isCheckable
+            val own = ownText(node)
+            val indent = "  ".repeat(minOf(depth, 6))
+            if (actionable) {
                 val id = next++
                 nodes[id] = node
                 val role = node.className?.toString()?.substringAfterLast('.') ?: "View"
-                val label = listOf(text, desc).filter { it.isNotEmpty() }.distinct().joinToString(" | ").take(120)
+                val viewId = node.viewIdResourceName?.substringAfter(":id/")?.takeIf { it.isNotBlank() }
+                val label = own.ifEmpty {
+                    if (node.isScrollable) "" else mutableListOf<String>().also { innerText(node, it) }.joinToString(" · ")
+                }.take(140)
+                val hint = node.hintText?.toString()?.trim().orEmpty()
                 val flags = buildList {
                     if (node.isClickable) add("click")
                     if (node.isEditable) add("edit")
@@ -73,18 +96,39 @@ class AgentAccessibilityService : AccessibilityService() {
                     if (node.isSelected) add("selected")
                     if (!node.isEnabled) add("disabled")
                 }.joinToString(",")
-                sb.append("  ".repeat(minOf(depth, 6)))
-                    .append("[$id] $role")
+                sb.append(indent).append("[$id] $role")
+                    .append(if (viewId != null) " #$viewId" else "")
                     .append(if (label.isNotEmpty()) " \"$label\"" else "")
                     .append(if (hint.isNotEmpty() && node.isEditable) " hint=\"${hint.take(60)}\"" else "")
-                    .append(if (flags.isNotEmpty()) " ($flags)" else "")
-                    .append('\n')
+                    .append(" ($flags)\n")
+            } else if (own.isNotEmpty() && !insideActionable) {
+                sb.append(indent).append("- \"${own.take(160)}\"\n")
             }
-            for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it, depth + 1) }
+            val childInside = insideActionable || (actionable && !node.isScrollable)
+            for (i in 0 until node.childCount) node.getChild(i)?.let { walk(it, depth + 1, childInside) }
         }
-        walk(root, 0)
+        walk(root, 0, false)
         if (sb.length > maxChars) sb.append("... (truncated)\n")
         return sb.toString()
+    }
+
+    /** Finds a visible clickable element by resource id suffix or content description, without re-reading the screen. */
+    fun findClickable(viewIds: List<String>, descriptions: List<String>): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        fun search(n: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            if (n.isVisibleToUser && n.isEnabled) {
+                val vid = n.viewIdResourceName?.substringAfter(":id/")
+                val desc = n.contentDescription?.toString()
+                if ((vid != null && vid in viewIds) || (desc != null && descriptions.any { desc.equals(it, ignoreCase = true) })) {
+                    var cur: AccessibilityNodeInfo? = n
+                    while (cur != null && !cur.isClickable) cur = cur.parent
+                    if (cur != null) return cur
+                }
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { c -> search(c)?.let { return it } }
+            return null
+        }
+        return search(root)
     }
 
     @Synchronized
