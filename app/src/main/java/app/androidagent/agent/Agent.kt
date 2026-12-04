@@ -5,7 +5,7 @@ import android.util.Log
 import app.androidagent.llm.ResponsesClient
 import app.androidagent.store.ActionStatus
 import app.androidagent.store.Store
-import app.androidagent.tools.PhoneTools
+import app.androidagent.tools.Tool
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.ZonedDateTime
@@ -15,7 +15,8 @@ import java.util.UUID
 /** Runs one request at a time: model call, tool calls, repeat, until the model answers in text. */
 class Agent(
     private val llm: ResponsesClient,
-    private val tools: PhoneTools,
+    /** Tools available for this request: phone tools plus connected MCP connectors. */
+    private val tools: () -> List<Tool>,
     private val store: Store,
 ) {
     interface Listener {
@@ -44,6 +45,8 @@ class Agent(
         trimHistory()
 
         try {
+            val available = tools()
+            val schemas = available.map { it.schema() }
             for (step in 1..MAX_STEPS) {
                 if (cancelled) {
                     store.finishTask(taskId, "cancelled")
@@ -51,7 +54,7 @@ class Agent(
                     return
                 }
                 compactOldScreens()
-                val result = llm.create(instructions(), JSONArray(history), tools.all.map { it.schema() })
+                val result = llm.create(instructions(available), JSONArray(history), schemas)
                 val calls = mutableListOf<JSONObject>()
                 var answer = ""
                 for (item in result.outputItems) {
@@ -78,7 +81,7 @@ class Agent(
                 }
                 for (call in calls) {
                     if (cancelled) break
-                    val output = execute(taskId, call, listener)
+                    val output = execute(taskId, call, available, listener)
                     history += JSONObject()
                         .put("type", "function_call_output")
                         .put("call_id", call.getString("call_id"))
@@ -94,10 +97,10 @@ class Agent(
         }
     }
 
-    private fun execute(taskId: String, call: JSONObject, listener: Listener): String {
+    private fun execute(taskId: String, call: JSONObject, available: List<Tool>, listener: Listener): String {
         val name = call.optString("name")
         val argsText = call.optString("arguments", "{}")
-        val tool = tools.byName(name)
+        val tool = available.firstOrNull { it.name == name }
         val started = System.currentTimeMillis()
         if (tool == null) {
             store.logAction(taskId, name, argsText, ActionStatus.FAILED, "unknown tool", 0)
@@ -157,7 +160,7 @@ class Agent(
         }
     }
 
-    private fun instructions(): String {
+    private fun instructions(available: List<Tool>): String {
         val now = ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm z"))
         val memories = store.memories(limit = 40).joinToString("\n") { "- ${it.text}" }.ifBlank { "(none yet)" }
         return """
@@ -178,10 +181,20 @@ class Agent(
             - Your answers are spoken aloud. Keep them to one or two short sentences, in plain words, with no markdown, lists or emoji.
             - Report what you did and anything the user still needs to do.
 
+            Connected services: ${connectedServices(available)}
+            - Use connector tools (names starting with mcp_) for email and other online services when they are connected. They are reliable and work in the background.
+            - Gmail connector tools can search, read and draft email, but not send it. After drafting, tell the user the draft is in Gmail.
+            - For calendar questions use calendar_events and calendar_add_event (they work on the phone's synced calendars).
+            - For rides, use uber_ride. It opens Uber with the destination set; the user picks the ride and confirms the fare.
+
             What you know about the user:
             $memories
         """.trimIndent()
     }
+
+    private fun connectedServices(available: List<Tool>): String =
+        available.mapNotNull { t -> Regex("^\\[([^\\]]+)\\]").find(t.description)?.groupValues?.get(1)?.takeIf { t.name.startsWith("mcp_") } }
+            .distinct().joinToString(", ").ifBlank { "none" }
 
     companion object {
         private const val TAG = "Agent"

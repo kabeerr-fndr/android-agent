@@ -37,6 +37,8 @@ The `app/` module is a native Android app (Kotlin, no third-party libraries, min
 - **Sign in with ChatGPT** (OAuth with PKCE and a loopback redirect on `127.0.0.1`), or an OpenAI API key as a fallback.
 - **Voice:** Android's on-device speech recognizer and text-to-speech.
 - **Agent loop:** Responses API with function tools. Direct tools first (alarm, timer, call, SMS, email, maps, web, calendar, settings, flashlight, media), then screen control through an Accessibility service (read screen, tap, type, scroll, system buttons).
+- **Connectors:** a built-in MCP client (Streamable HTTP, OAuth with discovery and dynamic registration). Gmail preset uses Google's official Gmail MCP server with your own Google Cloud OAuth client. Any other remote MCP server can be added by URL.
+- **On-device integrations:** calendar read/add/delete through Android's calendar provider, WhatsApp messages through WhatsApp's link plus auto-Send, Uber rides through Uber's deep link.
 - **Memory:** facts the agent saves, stored in SQLite on the phone, editable in the Memory screen.
 - **Reliability:** every action is logged as verified, dispatched or failed, plus a "Did it work?" rating per request. The Reliability screen shows success rates per tool.
 
@@ -49,6 +51,10 @@ Needs JDK 17 and the Android SDK (`platforms;android-36`). Put `sdk.dir=...` in 
 ```
 
 Install with `adb install -r app/build/outputs/apk/release/app-release.apk`, or copy the APK to the phone and open it.
+
+### Installing on Android in India and other fraud-protection regions
+
+Play Protect blocks sideloaded apps that include an Accessibility service when they're installed from a browser, messaging app or file manager (`INSTALL_FAILED_VERIFICATION_FAILURE`). Install over adb instead (`adb install app-release.apk`), or turn off "Scan apps with Play Protect" in the Play Store while installing and turn it back on afterwards.
 
 ### First run on the phone
 

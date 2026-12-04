@@ -135,10 +135,26 @@ class PhoneTools(private val context: Context, private val store: Store) {
             startIntent(Intent(Intent.ACTION_VIEW, Uri.parse(uri)), "Opened maps for ${a.getString("destination")}.", expectUi = true)
         },
 
-        Tool("create_calendar_event", "Open the calendar with a new event filled in for the user to save.",
-            params("title" to str("Event title"), "start" to str("Local start time, ISO format like 2026-12-05T15:00"),
-                "end" to str("Local end time, ISO format"), "location" to str("Optional location"),
-                optional = setOf("end", "location"))) { a -> calendarEvent(a) },
+        Tool("calendar_events", "List events from the phone's calendars (including synced Google calendars) in a time range.",
+            params("start" to str("Local start time, ISO like 2026-12-05T00:00"), "end" to str("Local end time, ISO"),
+                "query" to str("Optional text to match in title, location or description"), optional = setOf("query"))) { a ->
+            calendarEvents(a.getString("start"), a.getString("end"), a.optString("query").takeIf { it.isNotBlank() })
+        },
+
+        Tool("calendar_add_event", "Add an event directly to the user's main calendar.",
+            params("title" to str("Event title"), "start" to str("Local start time, ISO like 2026-12-05T15:00"),
+                "end" to str("Local end time, ISO. Defaults to one hour after start"), "location" to str("Optional location"),
+                "description" to str("Optional notes"), "all_day" to bool("true for an all-day event"),
+                optional = setOf("end", "location", "description", "all_day"))) { a -> calendarAdd(a) },
+
+        Tool("calendar_delete_event", "Delete a calendar event by the id from calendar_events. Confirm with the user first.",
+            params("event_id" to int("Event id"))) { a -> calendarDelete(a.getLong("event_id")) },
+
+        Tool("uber_ride", "Open Uber with the pickup and destination filled in. The user chooses the ride type and confirms the fare.",
+            params("destination" to str("Destination address or place name"),
+                "pickup" to str("Optional pickup address. Defaults to current location"), optional = setOf("pickup"))) { a ->
+            uberRide(a.getString("destination"), a.optString("pickup").takeIf { it.isNotBlank() })
+        },
 
         Tool("open_settings", "Open a system settings page.",
             params("page" to enumOf("Settings page", "main", "wifi", "bluetooth", "display", "sound", "battery",
@@ -313,18 +329,131 @@ class PhoneTools(private val context: Context, private val store: Store) {
             if (canCall) "Calling $number." else "Dialer opened with $number (call permission not granted).", expectUi = true)
     }
 
-    private fun calendarEvent(a: JSONObject): ToolResult {
-        fun millis(s: String): Long? = try {
-            LocalDateTime.parse(s).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
-        } catch (_: DateTimeParseException) { null }
-        val start = millis(a.getString("start")) ?: return ToolResult(ActionStatus.FAILED, "Bad start time: ${a.getString("start")}")
-        val end = a.optString("end").takeIf { it.isNotBlank() }?.let { millis(it) } ?: (start + 3_600_000)
-        val i = Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI)
-            .putExtra(CalendarContract.Events.TITLE, a.getString("title"))
-            .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, start)
-            .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, end)
-        a.optString("location").takeIf { it.isNotBlank() }?.let { i.putExtra(CalendarContract.Events.EVENT_LOCATION, it) }
-        return startIntent(i, "Calendar opened with the event filled in. The user needs to save it.", expectUi = true)
+    private fun localMillis(s: String): Long? = try {
+        LocalDateTime.parse(s.trim().removeSuffix("Z")).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+    } catch (_: DateTimeParseException) {
+        try { java.time.LocalDate.parse(s.trim()).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli() }
+        catch (_: DateTimeParseException) { null }
+    }
+
+    private fun fmt(ms: Long, allDay: Boolean = false): String {
+        val zone = if (allDay) ZoneId.of("UTC") else ZoneId.systemDefault()
+        val dt = java.time.Instant.ofEpochMilli(ms).atZone(zone)
+        return if (allDay) dt.toLocalDate().toString() + " (all day)" else dt.toLocalDateTime().toString().take(16)
+    }
+
+    private fun calendarEvents(start: String, end: String, query: String?): ToolResult {
+        if (context.checkSelfPermission(Manifest.permission.READ_CALENDAR) != PackageManager.PERMISSION_GRANTED) {
+            return ToolResult(ActionStatus.FAILED, "Calendar permission not granted. Ask the user to allow it in the app.")
+        }
+        val from = localMillis(start) ?: return ToolResult(ActionStatus.FAILED, "Bad start time: $start")
+        val to = localMillis(end) ?: return ToolResult(ActionStatus.FAILED, "Bad end time: $end")
+        val uri = CalendarContract.Instances.CONTENT_URI.buildUpon()
+            .appendPath(from.toString()).appendPath(to.toString()).build()
+        val cols = arrayOf(
+            CalendarContract.Instances.EVENT_ID, CalendarContract.Instances.TITLE, CalendarContract.Instances.BEGIN,
+            CalendarContract.Instances.END, CalendarContract.Instances.ALL_DAY, CalendarContract.Instances.EVENT_LOCATION,
+            CalendarContract.Instances.DESCRIPTION, CalendarContract.Instances.CALENDAR_DISPLAY_NAME,
+        )
+        val out = mutableListOf<String>()
+        context.contentResolver.query(uri, cols, null, null, "${CalendarContract.Instances.BEGIN} ASC")?.use { c ->
+            while (c.moveToNext() && out.size < 60) {
+                val title = c.getString(1).orEmpty()
+                val loc = c.getString(5).orEmpty()
+                val desc = c.getString(6).orEmpty()
+                if (query != null && listOf(title, loc, desc).none { it.contains(query, ignoreCase = true) }) continue
+                val allDay = c.getInt(4) == 1
+                out += "id ${c.getLong(0)}: $title, ${fmt(c.getLong(2), allDay)}" +
+                    (if (!allDay) " to ${fmt(c.getLong(3))}" else "") +
+                    (if (loc.isNotBlank()) ", at $loc" else "") + " [${c.getString(7).orEmpty()}]"
+            }
+        }
+        return ToolResult(ActionStatus.VERIFIED, if (out.isEmpty()) "No events in that range." else out.joinToString("\n"))
+    }
+
+    /** The calendar new events go to: the primary synced Google calendar if there is one, else any writable one. */
+    private fun defaultCalendarId(): Long? {
+        val cols = arrayOf(CalendarContract.Calendars._ID, CalendarContract.Calendars.IS_PRIMARY, CalendarContract.Calendars.ACCOUNT_TYPE)
+        val sel = "${CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL} >= ${CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR} AND " +
+            "${CalendarContract.Calendars.VISIBLE} = 1"
+        val rows = mutableListOf<Triple<Long, Boolean, String>>()
+        context.contentResolver.query(CalendarContract.Calendars.CONTENT_URI, cols, sel, null, null)?.use { c ->
+            while (c.moveToNext()) rows += Triple(c.getLong(0), c.getInt(1) == 1, c.getString(2).orEmpty())
+        }
+        return (rows.firstOrNull { it.second && it.third == "com.google" } ?: rows.firstOrNull { it.second }
+            ?: rows.firstOrNull { it.third == "com.google" } ?: rows.firstOrNull())?.first
+    }
+
+    private fun calendarAdd(a: JSONObject): ToolResult {
+        val allDay = a.optBoolean("all_day", false)
+        val start = localMillis(a.getString("start")) ?: return ToolResult(ActionStatus.FAILED, "Bad start time: ${a.getString("start")}")
+        val end = a.optString("end").takeIf { it.isNotBlank() }?.let { localMillis(it) } ?: (start + if (allDay) 86_400_000 else 3_600_000)
+        if (context.checkSelfPermission(Manifest.permission.WRITE_CALENDAR) != PackageManager.PERMISSION_GRANTED) {
+            val i = Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI)
+                .putExtra(CalendarContract.Events.TITLE, a.getString("title"))
+                .putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, start)
+                .putExtra(CalendarContract.EXTRA_EVENT_END_TIME, end)
+            return startIntent(i, "Calendar permission not granted, so I opened the event for the user to save.", expectUi = true)
+        }
+        val calId = defaultCalendarId() ?: return ToolResult(ActionStatus.FAILED, "No writable calendar on this phone.")
+        val values = android.content.ContentValues().apply {
+            put(CalendarContract.Events.CALENDAR_ID, calId)
+            put(CalendarContract.Events.TITLE, a.getString("title"))
+            a.optString("location").takeIf { it.isNotBlank() }?.let { put(CalendarContract.Events.EVENT_LOCATION, it) }
+            a.optString("description").takeIf { it.isNotBlank() }?.let { put(CalendarContract.Events.DESCRIPTION, it) }
+            if (allDay) {
+                val day = java.time.Instant.ofEpochMilli(start).atZone(ZoneId.systemDefault()).toLocalDate()
+                val utcStart = day.atStartOfDay(ZoneId.of("UTC")).toInstant().toEpochMilli()
+                put(CalendarContract.Events.DTSTART, utcStart)
+                put(CalendarContract.Events.DTEND, utcStart + 86_400_000)
+                put(CalendarContract.Events.ALL_DAY, 1)
+                put(CalendarContract.Events.EVENT_TIMEZONE, "UTC")
+            } else {
+                put(CalendarContract.Events.DTSTART, start)
+                put(CalendarContract.Events.DTEND, end)
+                put(CalendarContract.Events.EVENT_TIMEZONE, ZoneId.systemDefault().id)
+            }
+        }
+        val uri = try {
+            context.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
+        } catch (e: Exception) {
+            return ToolResult(ActionStatus.FAILED, "Couldn't add the event: ${e.message}")
+        } ?: return ToolResult(ActionStatus.FAILED, "Couldn't add the event.")
+        return ToolResult(ActionStatus.VERIFIED, "Added \"${a.getString("title")}\" on ${fmt(start)} (event id ${uri.lastPathSegment}).")
+    }
+
+    private fun calendarDelete(eventId: Long): ToolResult {
+        if (context.checkSelfPermission(Manifest.permission.WRITE_CALENDAR) != PackageManager.PERMISSION_GRANTED) {
+            return ToolResult(ActionStatus.FAILED, "Calendar permission not granted.")
+        }
+        val rows = context.contentResolver.delete(
+            android.content.ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId), null, null)
+        return if (rows > 0) ToolResult(ActionStatus.VERIFIED, "Deleted event $eventId.")
+        else ToolResult(ActionStatus.FAILED, "No event with id $eventId.")
+    }
+
+    private fun uberRide(destination: String, pickup: String?): ToolResult {
+        @Suppress("DEPRECATION")
+        fun geocode(q: String): android.location.Address? = try {
+            android.location.Geocoder(context).getFromLocationName(q, 1)?.firstOrNull()
+        } catch (_: Exception) { null }
+
+        val drop = geocode(destination)
+        val b = StringBuilder("action=setPickup")
+        if (pickup == null) b.append("&pickup=my_location") else {
+            val p = geocode(pickup) ?: return ToolResult(ActionStatus.FAILED, "Couldn't find the pickup \"$pickup\". Ask for a clearer address.")
+            b.append("&pickup[latitude]=${p.latitude}&pickup[longitude]=${p.longitude}")
+                .append("&pickup[formatted_address]=").append(Uri.encode(pickup))
+        }
+        if (drop != null) b.append("&dropoff[latitude]=${drop.latitude}&dropoff[longitude]=${drop.longitude}")
+        b.append("&dropoff[nickname]=").append(Uri.encode(destination))
+            .append("&dropoff[formatted_address]=").append(Uri.encode(drop?.getAddressLine(0) ?: destination))
+        val installed = context.packageManager.getLaunchIntentForPackage("com.ubercab") != null
+        val uri = Uri.parse(if (installed) "uber://?$b" else "https://m.uber.com/ul/?$b")
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply { if (installed) setPackage("com.ubercab") }
+        val note = if (drop == null) " (couldn't pin the exact location, so check the destination in Uber)" else ""
+        return startIntent(intent, "Opened Uber to $destination$note. The user needs to choose a ride and confirm.",
+            expectPackage = if (installed) "com.ubercab" else null, expectUi = true)
     }
 
     private fun openSettings(page: String): ToolResult {

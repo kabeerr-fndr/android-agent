@@ -27,6 +27,8 @@ import app.androidagent.a11y.AgentAccessibilityService
 import app.androidagent.agent.Agent
 import app.androidagent.auth.ChatGptAuth
 import app.androidagent.llm.ResponsesClient
+import app.androidagent.mcp.McpClient
+import app.androidagent.mcp.McpTools
 import app.androidagent.store.Store
 import app.androidagent.tools.PhoneTools
 import app.androidagent.voice.Voice
@@ -57,7 +59,9 @@ class MainActivity : Activity() {
         store = Store.get(this)
         auth = ChatGptAuth(this)
         llm = ResponsesClient(this, auth)
-        agent = Agent(llm, PhoneTools(applicationContext, store), store)
+        val phoneTools = PhoneTools(applicationContext, store)
+        val mcpTools = McpTools(McpClient(applicationContext))
+        agent = Agent(llm, { phoneTools.all + mcpTools.tools() }, store)
         voice = Voice(this)
         buildUi()
         requestBasicPermissions()
@@ -135,6 +139,7 @@ class MainActivity : Activity() {
                 .apply { marginEnd = dp(8) })
         }
         navButton("Reliability") { startActivity(Intent(this, StatsActivity::class.java)) }
+        navButton("Connectors") { startActivity(Intent(this, ConnectorsActivity::class.java)) }
         navButton("Memory") { startActivity(Intent(this, MemoryActivity::class.java)) }
         navButton("New chat") { agent.reset(); transcript.removeAllViews(); addBubble("New conversation.", system = true) }
         navButton("Settings") { showSettings() }
@@ -296,7 +301,8 @@ class MainActivity : Activity() {
     // --- actions ---
 
     private fun requestBasicPermissions() {
-        val wanted = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE)
+        val wanted = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 1)
     }
