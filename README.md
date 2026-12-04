@@ -22,6 +22,7 @@ Use a voice-first, minimal Android interface with ChatGPT/Codex as the intellige
 | [Implementation plan](docs/08-roadmap.md) | Spikes, milestones, acceptance tests and blockers |
 | [Launcher concept](docs/09-launcher.md) | Related task-first home screen, separately scoped |
 | [Decision log](docs/adr/0001-decisions.md) | Accepted constraints, preferences, proposals and open choices |
+| [Devil's advocate](docs/10-devils-advocate.md) | What in the vision can't work as stated, and where we landed |
 
 ## Current direction
 
