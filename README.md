@@ -27,4 +27,10 @@ Use a voice-first, minimal Android interface with ChatGPT/Codex as the intellige
 
 Try direct app MCPs/APIs and deterministic Android intents before UI automation. Use Accessibility as a broad fallback; use Shizuku only for supported elevated actions. Investigate Android Use as a front-end candidate, Droid MCP as an execution-layer candidate, and Mobilerun MCP for deep-link discovery. Rube and Pipedream were reported not working; diagnose rather than assume the cause. MetaMCP is a possible self-controlled gateway, not a confirmed fix.
 
-No credentials, personal messages, tokens or device data belong in this repository. Keep the remote private from creation. No license selected; do not copy upstream code before reviewing its license.
+No credentials, personal messages, tokens or device data belong in this repository. Do not copy upstream code before reviewing its license.
+
+## License
+
+Copyright (C) 2026 Aditya Painuli.
+
+Licensed under the [GNU Affero General Public License v3.0](LICENSE). Commercial licenses are available from the copyright holder. Contributions require the [Contributor License Agreement](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
