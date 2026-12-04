@@ -15,6 +15,7 @@ import android.provider.ContactsContract
 import android.provider.Settings
 import android.view.KeyEvent
 import app.androidagent.a11y.AgentAccessibilityService
+import app.androidagent.notify.NotificationReader
 import app.androidagent.store.ActionStatus
 import app.androidagent.store.Store
 import org.json.JSONArray
@@ -154,6 +155,38 @@ class PhoneTools(private val context: Context, private val store: Store) {
             params("destination" to str("Destination address or place name"),
                 "pickup" to str("Optional pickup address. Defaults to current location"), optional = setOf("pickup"))) { a ->
             uberRide(a.getString("destination"), a.optString("pickup").takeIf { it.isNotBlank() })
+        },
+
+        Tool("read_notifications", "Read recent notifications on this phone (messages from WhatsApp, SMS, Slack, email and other apps). " +
+            "Each entry has a key for reply_to_notification.",
+            params("app" to str("Optional app name to filter, e.g. WhatsApp"), "query" to str("Optional text to search for"),
+                "hours" to int("How far back to look, in hours. Default 24"), optional = setOf("app", "query", "hours"))) { a ->
+            readNotifications(a.optString("app").takeIf { it.isNotBlank() }, a.optString("query").takeIf { it.isNotBlank() },
+                a.optInt("hours", 24))
+        },
+
+        Tool("reply_to_notification", "Reply to a message notification through its reply button, without opening the app. " +
+            "Only works while the notification is still showing.",
+            params("key" to str("Notification key from read_notifications"), "text" to str("Reply text"))) { a ->
+            val reader = NotificationReader.instance
+                ?: return@Tool ToolResult(ActionStatus.FAILED, NO_NOTIF)
+            val err = reader.reply(a.getString("key"), a.getString("text"))
+            if (err == null) ToolResult(ActionStatus.DISPATCHED, "Reply sent through the notification.")
+            else ToolResult(ActionStatus.FAILED, err)
+        },
+
+        Tool("get_location", "Get the phone's current location and address.", params()) { _ -> location() },
+
+        Tool("upi_pay", "Open a UPI app with a payment filled in. The user reviews it and enters their UPI PIN to pay; nothing is paid without that. " +
+            "Always confirm the payee and amount with the user before calling this.",
+            params("upi_id" to str("Payee UPI ID (VPA), like name@okbank"), "name" to str("Payee name"),
+                "amount" to str("Amount in rupees, like 250 or 250.50"), "note" to str("Optional payment note"),
+                optional = setOf("note"))) { a -> upiPay(a.getString("upi_id"), a.getString("name"), a.getString("amount"), a.optString("note")) },
+
+        Tool("zomato", "Open Zomato, optionally searching for a dish or restaurant. Use screen control after this to browse; " +
+            "the user places and pays for the order themselves.",
+            params("search" to str("Optional dish or restaurant to search for"), optional = setOf("search"))) { a ->
+            zomato(a.optString("search").takeIf { it.isNotBlank() })
         },
 
         Tool("open_settings", "Open a system settings page.",
@@ -432,6 +465,76 @@ class PhoneTools(private val context: Context, private val store: Store) {
         else ToolResult(ActionStatus.FAILED, "No event with id $eventId.")
     }
 
+    private fun readNotifications(app: String?, query: String?, hours: Int): ToolResult {
+        if (NotificationReader.instance == null) return ToolResult(ActionStatus.FAILED, NO_NOTIF)
+        val since = System.currentTimeMillis() - hours.coerceIn(1, 168) * 3_600_000L
+        val rows = store.notifications(app, query, since)
+        if (rows.isEmpty()) return ToolResult(ActionStatus.VERIFIED, "No matching notifications in the last $hours hours.")
+        return ToolResult(ActionStatus.VERIFIED, rows.joinToString("\n") { r ->
+            "${fmt(r.postedAt)} · ${r.app} · ${r.title}: ${r.text.take(300)}" + if (r.canReply) " [key=${r.key}]" else ""
+        })
+    }
+
+    @Suppress("MissingPermission")
+    private fun location(): ToolResult {
+        val fine = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val coarse = context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!fine && !coarse) return ToolResult(ActionStatus.FAILED, "Location permission not granted. Ask the user to allow it in the app.")
+        val lm = context.getSystemService(android.location.LocationManager::class.java)
+        val provider = listOf(android.location.LocationManager.FUSED_PROVIDER, android.location.LocationManager.GPS_PROVIDER,
+            android.location.LocationManager.NETWORK_PROVIDER).firstOrNull { lm.isProviderEnabled(it) }
+            ?: return ToolResult(ActionStatus.FAILED, "Location is turned off on the phone.")
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var loc: android.location.Location? = null
+        lm.getCurrentLocation(provider, null, context.mainExecutor) { loc = it; latch.countDown() }
+        latch.await(10, java.util.concurrent.TimeUnit.SECONDS)
+        val l = loc ?: lm.getLastKnownLocation(provider) ?: return ToolResult(ActionStatus.FAILED, "Couldn't get a location fix.")
+        @Suppress("DEPRECATION")
+        val address = try {
+            android.location.Geocoder(context).getFromLocation(l.latitude, l.longitude, 1)?.firstOrNull()?.getAddressLine(0)
+        } catch (_: Exception) { null }
+        return ToolResult(ActionStatus.VERIFIED, "Lat ${"%.5f".format(l.latitude)}, lng ${"%.5f".format(l.longitude)} " +
+            "(±${l.accuracy.toInt()} m)" + (address?.let { ". Address: $it" } ?: ""))
+    }
+
+    private fun upiPay(vpa: String, name: String, amount: String, note: String?): ToolResult {
+        val id = vpa.trim()
+        if (!Regex("^[A-Za-z0-9._-]{2,256}@[A-Za-z][A-Za-z0-9.-]{1,63}$").matches(id)) {
+            return ToolResult(ActionStatus.FAILED, "\"$vpa\" isn't a valid UPI ID.")
+        }
+        val amt = amount.trim().toBigDecimalOrNull()?.setScale(2, java.math.RoundingMode.HALF_UP)
+            ?: return ToolResult(ActionStatus.FAILED, "\"$amount\" isn't a valid amount.")
+        if (amt.signum() <= 0) return ToolResult(ActionStatus.FAILED, "The amount must be more than zero.")
+        val uri = Uri.Builder().scheme("upi").authority("pay")
+            .appendQueryParameter("pa", id)
+            .appendQueryParameter("pn", name.trim())
+            .appendQueryParameter("am", amt.toPlainString())
+            .appendQueryParameter("cu", "INR")
+            .apply { note?.takeIf { it.isNotBlank() }?.let { appendQueryParameter("tn", it.take(50)) } }
+            .build()
+        val chooser = Intent.createChooser(Intent(Intent.ACTION_VIEW, uri), "Pay ₹${amt.toPlainString()} with")
+        return startIntent(chooser, "Opened UPI payment of ₹${amt.toPlainString()} to $name ($id). " +
+            "The user picks their UPI app, checks the details and enters their PIN. If the app refuses, the user can pay from it manually.",
+            expectUi = true)
+    }
+
+    private fun zomato(search: String?): ToolResult {
+        val pkg = "com.application.zomato"
+        val installed = context.packageManager.getLaunchIntentForPackage(pkg) != null
+        if (!installed) {
+            val url = "https://www.zomato.com/" + (search?.let { "search?q=" + Uri.encode(it) } ?: "")
+            return startIntent(Intent(Intent.ACTION_VIEW, Uri.parse(url)), "Zomato isn't installed, so I opened zomato.com.", expectUi = true)
+        }
+        if (search != null) {
+            val deep = Intent(Intent.ACTION_VIEW, Uri.parse("zomato://search?q=" + Uri.encode(search))).setPackage(pkg)
+            val r = startIntent(deep, "Opened Zomato search for \"$search\".", expectPackage = pkg, expectUi = true)
+            if (r.status == ActionStatus.VERIFIED) return r
+        }
+        val launch = context.packageManager.getLaunchIntentForPackage(pkg)!!
+        return startIntent(launch, "Opened Zomato." + (search?.let { " Search for \"$it\" using screen control." } ?: ""),
+            expectPackage = pkg, expectUi = true)
+    }
+
     private fun uberRide(destination: String, pickup: String?): ToolResult {
         @Suppress("DEPRECATION")
         fun geocode(q: String): android.location.Address? = try {
@@ -543,6 +646,7 @@ class PhoneTools(private val context: Context, private val store: Store) {
             "de" to "49", "fr" to "33", "it" to "39", "es" to "34", "nl" to "31", "br" to "55", "id" to "62",
             "th" to "66", "my" to "60", "pk" to "92", "bd" to "880", "np" to "977", "lk" to "94", "sa" to "966",
         )
+        const val NO_NOTIF = "Notification access is off. Ask the user to turn it on for Android Agent from the app's setup card."
         const val NO_A11Y = "Screen control is off. Ask the user to turn on 'Android Agent actions' in Accessibility settings."
     }
 }

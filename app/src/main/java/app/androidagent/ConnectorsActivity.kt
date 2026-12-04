@@ -73,7 +73,9 @@ class ConnectorsActivity : Activity() {
                 else -> "Connected · ${s.tools.length()} tools"
             } + "\n${s.url}", 12f, color = Color.GRAY)
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            row.addView(button(if (connected) "Reconnect" else "Connect") { connect(s) })
+            row.addView(button(if (connected) "Reconnect" else "Connect") {
+                if (s.authHeader != null) askToken(s) else connect(s)
+            })
             if (connected) {
                 row.addView(button(if (s.enabled) "Turn off" else "Turn on") {
                     store.save(s.copy(enabled = !s.enabled)); render()
@@ -89,7 +91,14 @@ class ConnectorsActivity : Activity() {
         }
 
         text("Add a connector", 17f, bold = true)
-        if (servers.none { it.id == "gmail" }) col.addView(button("Add Gmail") { addGmail() })
+        val ids = servers.map { it.id }.toSet()
+        if ("gmail" !in ids) col.addView(button("Add Gmail") { addGoogle("gmail") })
+        if ("drive" !in ids) col.addView(button("Add Google Drive") { addGoogle("drive") })
+        if ("maps" !in ids) col.addView(button("Add Google Maps") { askToken(McpPresets.maps()) })
+        if ("notion" !in ids) col.addView(button("Add Notion") { McpPresets.notion().let { client.store.save(it); connect(it) } })
+        if ("github" !in ids) col.addView(button("Add GitHub") { askToken(McpPresets.github()) })
+        if ("slack" !in ids) col.addView(button("Add Slack") { addSlack() })
+        text("Zomato's MCP server only accepts approved apps for now, so food orders go through the Zomato app.", 12f, color = Color.GRAY)
         col.addView(button("Add another MCP server") { addCustom() })
 
         setContentView(ScrollView(this).apply { addView(col) })
@@ -107,25 +116,86 @@ class ConnectorsActivity : Activity() {
         fields.forEach { addView(it) }
     }
 
-    private fun addGmail() {
+    /** Gmail and Drive share one Google Cloud OAuth client, so the second one reuses the first one's client. */
+    private fun addGoogle(which: String) {
+        val store = client.store
+        val existing = store.all().firstOrNull { it.authorizeUrl == McpPresets.GOOGLE_AUTHORIZE && it.clientId != null }
+        fun save(clientId: String, secret: String?) {
+            val server = if (which == "drive") McpPresets.drive(clientId) else McpPresets.gmail(clientId)
+            store.save(server)
+            store.setClientSecret(server.id, secret)
+            connect(server)
+        }
+        if (existing != null) {
+            save(existing.clientId!!, store.clientSecret(existing.id))
+            return
+        }
         val id = field("OAuth client ID (…apps.googleusercontent.com)")
         val secret = field("OAuth client secret", password = true)
+        val label = if (which == "drive") "Google Drive" else "Gmail"
+        val can = if (which == "drive") "search and read your Drive files" else "search, read and draft email; it can't send"
         AlertDialog.Builder(this)
-            .setTitle("Add Gmail")
-            .setMessage("Gmail uses Google's official MCP server. It needs an OAuth client from your Google Cloud project " +
-                "(type: Desktop app). The agent can search, read and draft email; it can't send.")
+            .setTitle("Add $label")
+            .setMessage("$label uses Google's official MCP server. It needs an OAuth client from your Google Cloud project " +
+                "(type: Desktop app), with the $label API and MCP server turned on. The agent can $can.")
+            .setView(form(id, secret))
+            .setPositiveButton("Save and connect") { _, _ ->
+                val clientId = id.text.toString().trim()
+                if (clientId.isNotEmpty()) save(clientId, secret.text.toString().trim())
+            }
+            .setNeutralButton("Setup guide") { _, _ ->
+                startActivity(Intent(Intent.ACTION_VIEW,
+                    Uri.parse("https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server")))
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Servers that take an API key or personal access token instead of a browser sign-in. */
+    private fun askToken(server: McpServer) {
+        val maps = server.id == "maps"
+        val token = field(if (maps) "Google Maps API key" else "Personal access token", password = true)
+        AlertDialog.Builder(this)
+            .setTitle(server.name)
+            .setMessage(if (maps) "Create an API key in Google Cloud with the Maps Grounding Lite API enabled. " +
+                "Google bills Maps usage to that project." else
+                "Create a fine-grained personal access token on GitHub (Settings > Developer settings) with the repositories and permissions you want the agent to use.")
+            .setView(form(token))
+            .setPositiveButton("Save and connect") { _, _ ->
+                val t = token.text.toString().trim()
+                if (t.isEmpty()) return@setPositiveButton
+                client.store.save(server)
+                client.store.setStaticToken(server.id, t)
+                status = "Connecting ${server.name}…"
+                render()
+                client.connect(server) { error -> runOnUiThread { status = error ?: "${server.name} connected."; render() } }
+            }
+            .setNeutralButton("How to get one") { _, _ ->
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(if (maps)
+                    "https://developers.google.com/maps/ai/grounding-lite" else "https://github.com/settings/personal-access-tokens/new")))
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun addSlack() {
+        val id = field("Slack app client ID")
+        val secret = field("Slack app client secret", password = true)
+        AlertDialog.Builder(this)
+            .setTitle("Add Slack")
+            .setMessage("Slack's MCP server only works with registered Slack apps. Create one at api.slack.com/apps, " +
+                "add the redirect URL http://127.0.0.1 and the MCP scopes, then paste its client ID and secret.")
             .setView(form(id, secret))
             .setPositiveButton("Save and connect") { _, _ ->
                 val clientId = id.text.toString().trim()
                 if (clientId.isEmpty()) return@setPositiveButton
-                val server = McpPresets.gmail(clientId)
+                val server = McpPresets.slack(clientId)
                 client.store.save(server)
                 client.store.setClientSecret(server.id, secret.text.toString().trim())
                 connect(server)
             }
             .setNeutralButton("Setup guide") { _, _ ->
-                startActivity(Intent(Intent.ACTION_VIEW,
-                    Uri.parse("https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server")))
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://docs.slack.dev/ai/mcp-server")))
             }
             .setNegativeButton("Cancel", null)
             .show()

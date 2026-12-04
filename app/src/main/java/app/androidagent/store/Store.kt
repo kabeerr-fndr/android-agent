@@ -7,7 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 
 /** On-device store for long-term memory and the action reliability log. */
 class Store private constructor(context: Context) :
-    SQLiteOpenHelper(context, "agent.db", null, 1) {
+    SQLiteOpenHelper(context, "agent.db", null, 2) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -28,6 +28,7 @@ class Store private constructor(context: Context) :
                 duration_ms INTEGER NOT NULL,
                 created_at INTEGER NOT NULL)"""
         )
+        createNotifications(db)
         db.execSQL(
             """CREATE TABLE task_log(
                 id TEXT PRIMARY KEY,
@@ -38,7 +39,58 @@ class Store private constructor(context: Context) :
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) createNotifications(db)
+    }
+
+    private fun createNotifications(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS notification_log(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key TEXT NOT NULL,
+                package TEXT NOT NULL,
+                app TEXT NOT NULL,
+                title TEXT NOT NULL,
+                text TEXT NOT NULL,
+                can_reply INTEGER NOT NULL,
+                posted_at INTEGER NOT NULL)"""
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_notif_time ON notification_log(posted_at)")
+    }
+
+    data class NotificationRow(
+        val id: Long, val key: String, val pkg: String, val app: String, val title: String,
+        val text: String, val canReply: Boolean, val postedAt: Long,
+    )
+
+    fun addNotification(key: String, pkg: String, app: String, title: String, text: String, canReply: Boolean, postedAt: Long) {
+        val db = writableDatabase
+        // Messaging apps repost the same conversation notification as it grows; keep one row per message text.
+        db.delete("notification_log", "key = ? AND text = ?", arrayOf(key, text))
+        db.insert("notification_log", null, ContentValues().apply {
+            put("key", key); put("package", pkg); put("app", app); put("title", title); put("text", text)
+            put("can_reply", if (canReply) 1 else 0); put("posted_at", postedAt)
+        })
+        db.delete("notification_log", "posted_at < ?", arrayOf((System.currentTimeMillis() - RETENTION_MS).toString()))
+    }
+
+    fun notifications(app: String?, query: String?, sinceMs: Long, limit: Int = 40): List<NotificationRow> {
+        val where = mutableListOf("posted_at >= ?")
+        val args = mutableListOf(sinceMs.toString())
+        app?.let { where += "(lower(app) LIKE ? OR lower(package) LIKE ?)"; args += "%${it.lowercase()}%"; args += "%${it.lowercase()}%" }
+        query?.let { where += "(lower(title) LIKE ? OR lower(text) LIKE ?)"; args += "%${it.lowercase()}%"; args += "%${it.lowercase()}%" }
+        readableDatabase.query("notification_log", null, where.joinToString(" AND "), args.toTypedArray(),
+            null, null, "posted_at DESC", limit.toString()).use { c ->
+            val out = mutableListOf<NotificationRow>()
+            while (c.moveToNext()) out += NotificationRow(c.getLong(0), c.getString(1), c.getString(2), c.getString(3),
+                c.getString(4), c.getString(5), c.getInt(6) == 1, c.getLong(7))
+            return out
+        }
+    }
+
+    fun clearNotifications() {
+        writableDatabase.delete("notification_log", null, null)
+    }
 
     data class Memory(val id: Long, val text: String, val source: String, val createdAt: Long)
 
@@ -139,6 +191,8 @@ class Store private constructor(context: Context) :
         }
 
     companion object {
+        /** Notifications are kept for 7 days, on this phone only. */
+        const val RETENTION_MS = 7L * 24 * 3600 * 1000
         @Volatile private var instance: Store? = null
         fun get(context: Context): Store =
             instance ?: synchronized(this) {

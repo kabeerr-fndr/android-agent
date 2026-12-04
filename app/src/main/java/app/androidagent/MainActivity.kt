@@ -3,6 +3,7 @@ package app.androidagent
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.NotificationManager
 import android.app.role.RoleManager
 import android.content.ComponentName
 import android.content.Intent
@@ -29,6 +30,7 @@ import app.androidagent.auth.ChatGptAuth
 import app.androidagent.llm.ResponsesClient
 import app.androidagent.mcp.McpClient
 import app.androidagent.mcp.McpTools
+import app.androidagent.notify.NotificationReader
 import app.androidagent.store.Store
 import app.androidagent.tools.PhoneTools
 import app.androidagent.voice.Voice
@@ -228,6 +230,12 @@ class MainActivity : Activity() {
                 "If Android says the setting is restricted: open App info for Android Agent, tap the menu, then 'Allow restricted settings'.",
                 "Open Accessibility settings") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         }
+        val nm = getSystemService(NotificationManager::class.java)
+        if (!nm.isNotificationListenerAccessGranted(ComponentName(this, NotificationReader::class.java))) {
+            row("Optional: let the agent read and reply to your notifications (WhatsApp, SMS, Slack). " +
+                "They stay on this phone for 7 days.",
+                "Open notification access") { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+        }
         if (!isDefaultAssistant()) {
             row("Optional: make Android Agent your default assistant to open it with a long press of the power button.",
                 "Open default apps") { startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) }
@@ -302,7 +310,8 @@ class MainActivity : Activity() {
 
     private fun requestBasicPermissions() {
         val wanted = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE,
-            Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR)
+            Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR,
+            Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 1)
     }

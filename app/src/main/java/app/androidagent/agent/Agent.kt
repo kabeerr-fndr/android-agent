@@ -186,6 +186,11 @@ class Agent(
             - Gmail connector tools can search, read and draft email, but not send it. After drafting, tell the user the draft is in Gmail.
             - For calendar questions use calendar_events and calendar_add_event (they work on the phone's synced calendars).
             - For rides, use uber_ride. It opens Uber with the destination set; the user picks the ride and confirms the fare.
+            - For "what did X say", "any new messages" or summaries of recent messages, use read_notifications first. To reply, use reply_to_notification with the key it returned, after the user confirms the text.
+            - For "where am I" or anything near the user, use get_location.
+            - For UPI payments use upi_pay. Always say the payee and amount and get a clear yes first. The user picks their UPI app and enters their own PIN; never say the payment is done until they confirm it.
+            - For food, use zomato to open a search. The user picks the order and pays themselves. Never place or pay for an order.
+            - Google Maps, Drive, Notion, GitHub and Slack connector tools, when connected, are better than screen control for those services.
 
             What you know about the user:
             $memories

@@ -5,4 +5,5 @@
     <string name="memory_title">Memory</string>
     <string name="a11y_label">Android Agent actions</string>
     <string name="a11y_description">Lets Android Agent read the current screen and tap, type and scroll in other apps when you ask it to. Every action is logged in the app.</string>
+    <string name="notif_label">Android Agent notifications</string>
 </resources>

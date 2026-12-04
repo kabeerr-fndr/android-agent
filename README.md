@@ -37,8 +37,8 @@ The `app/` module is a native Android app (Kotlin, no third-party libraries, min
 - **Sign in with ChatGPT** (OAuth with PKCE and a loopback redirect on `127.0.0.1`), or an OpenAI API key as a fallback.
 - **Voice:** Android's on-device speech recognizer and text-to-speech.
 - **Agent loop:** Responses API with function tools. Direct tools first (alarm, timer, call, SMS, email, maps, web, calendar, settings, flashlight, media), then screen control through an Accessibility service (read screen, tap, type, scroll, system buttons).
-- **Connectors:** a built-in MCP client (Streamable HTTP, OAuth with discovery and dynamic registration). Gmail preset uses Google's official Gmail MCP server with your own Google Cloud OAuth client. Any other remote MCP server can be added by URL.
-- **On-device integrations:** calendar read/add/delete through Android's calendar provider, WhatsApp messages through WhatsApp's link plus auto-Send, Uber rides through Uber's deep link.
+- **Connectors:** a built-in MCP client (Streamable HTTP, OAuth with discovery and dynamic registration, or an API key/token header). Presets: Gmail and Google Drive (Google's official MCP servers, your own Google Cloud OAuth client), Google Maps (API key), Notion, GitHub (personal access token) and Slack (your own Slack app). Any other remote MCP server can be added by URL. Zomato's MCP server only accepts approved apps, so it isn't a preset.
+- **On-device integrations:** calendar read/add/delete through Android's calendar provider, WhatsApp messages through WhatsApp's link plus auto-Send, Uber rides through Uber's deep link, notification reading and replies (kept on the phone for 7 days), current location, UPI payments through the `upi://pay` intent (you pick the UPI app and enter your PIN) and Zomato search.
 - **Memory:** facts the agent saves, stored in SQLite on the phone, editable in the Memory screen.
 - **Reliability:** every action is logged as verified, dispatched or failed, plus a "Did it work?" rating per request. The Reliability screen shows success rates per tool.
 
@@ -58,7 +58,7 @@ Play Protect blocks sideloaded apps that include an Accessibility service when t
 
 ### First run on the phone
 
-1. Allow microphone, contacts and phone permissions.
+1. Allow microphone, contacts, phone, calendar and location permissions. Optional: turn on notification access from the setup card.
 2. Sign in with ChatGPT (Plus or Pro) in the browser, then tap "Return to Android Agent".
 3. Turn on "Android Agent actions" in Accessibility settings. For a sideloaded app, Android may first require App info > menu > "Allow restricted settings".
 4. Optional: Settings > Apps > Default apps > Digital assistant app > Android Agent, to open it with a long press of the power button.

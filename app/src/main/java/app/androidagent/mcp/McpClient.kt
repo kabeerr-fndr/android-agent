@@ -80,6 +80,12 @@ class McpClient(context: Context) {
 
     /** Opens the browser to connect [server]. [onDone] gets null on success, or an error message. */
     fun connect(server: McpServer, onDone: (String?) -> Unit) {
+        if (server.authHeader != null) {
+            Thread {
+                onDone(try { refreshTools(server.id); null } catch (e: Exception) { "Couldn't connect: ${e.message}" })
+            }.start()
+            return
+        }
         Thread {
             val endpoints = try { discover(server) } catch (e: Exception) { return@Thread onDone(e.message) }
             val pkce = LoopbackOAuth.pkce()
@@ -172,13 +178,21 @@ class McpClient(context: Context) {
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Accept", "application/json, text/event-stream")
             setRequestProperty("MCP-Protocol-Version", PROTOCOL)
-            bearer(server)?.let { setRequestProperty("Authorization", "Bearer $it") }
+            if (server.authHeader != null) {
+                store.staticToken(server.id)?.let { token ->
+                    val value = if (server.authHeader.equals("Authorization", true) && !token.startsWith("Bearer ")) "Bearer $token" else token
+                    setRequestProperty(server.authHeader, value)
+                }
+            } else {
+                bearer(server)?.let { setRequestProperty("Authorization", "Bearer $it") }
+            }
             sessions[server.id]?.let { setRequestProperty("Mcp-Session-Id", it) }
         }
         conn.outputStream.use { it.write(msg.toString().toByteArray()) }
         val status = conn.responseCode
         conn.getHeaderField("Mcp-Session-Id")?.let { sessions[server.id] = it }
 
+        if (status == 401 && server.authHeader != null) throw McpException("${server.name} rejected the key or token.")
         if (status == 401 && !retried) {
             store.secure.put(store.key(server.id, "expires"), "0")
             if (refresh(server) != null) return rpc(server, method, params, notification, retried = true)
