@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Android Agent</string>
+    <string name="stats_title">Action reliability</string>
+    <string name="memory_title">Memory</string>
+    <string name="a11y_label">Android Agent actions</string>
+    <string name="a11y_description">Lets Android Agent read the current screen and tap, type and scroll in other apps when you ask it to. Every action is logged in the app.</string>
+</resources>

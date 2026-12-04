@@ -1,0 +1,182 @@
+package app.androidagent.agent
+
+import android.os.Build
+import app.androidagent.llm.ResponsesClient
+import app.androidagent.store.ActionStatus
+import app.androidagent.store.Store
+import app.androidagent.tools.PhoneTools
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+
+/** Runs one request at a time: model call, tool calls, repeat, until the model answers in text. */
+class Agent(
+    private val llm: ResponsesClient,
+    private val tools: PhoneTools,
+    private val store: Store,
+) {
+    interface Listener {
+        fun onStep(text: String)
+        fun onAnswer(text: String)
+        fun onError(text: String)
+    }
+
+    /** Conversation so far, sent in full on every request (the route keeps no server-side state). */
+    private val history = mutableListOf<JSONObject>()
+
+    @Volatile var cancelled = false
+
+    var lastTaskId: String? = null
+        private set
+
+    fun reset() = history.clear()
+
+    fun run(request: String, listener: Listener) {
+        cancelled = false
+        val taskId = UUID.randomUUID().toString()
+        lastTaskId = taskId
+        store.startTask(taskId, request)
+        history += JSONObject().put("role", "user").put("content", request)
+        trimHistory()
+
+        try {
+            for (step in 1..MAX_STEPS) {
+                if (cancelled) {
+                    store.finishTask(taskId, "cancelled")
+                    listener.onAnswer("Stopped.")
+                    return
+                }
+                compactOldScreens()
+                val result = llm.create(instructions(), JSONArray(history), tools.all.map { it.schema() })
+                val calls = mutableListOf<JSONObject>()
+                var answer = ""
+                for (item in result.outputItems) {
+                    when (item.optString("type")) {
+                        "function_call" -> {
+                            calls += item
+                            history += JSONObject(item.toString()).apply { remove("id"); remove("status") }
+                        }
+                        "message" -> {
+                            val text = messageText(item)
+                            if (text.isNotBlank()) {
+                                answer += text
+                                history += JSONObject().put("role", "assistant").put("content", text)
+                            }
+                        }
+                    }
+                }
+                if (calls.isEmpty()) {
+                    val final = answer.ifBlank { result.text }.ifBlank { "Done." }
+                    store.finishTask(taskId, "answered")
+                    listener.onAnswer(final)
+                    return
+                }
+                for (call in calls) {
+                    if (cancelled) break
+                    val output = execute(taskId, call, listener)
+                    history += JSONObject()
+                        .put("type", "function_call_output")
+                        .put("call_id", call.getString("call_id"))
+                        .put("output", output)
+                }
+            }
+            store.finishTask(taskId, "step_limit")
+            listener.onAnswer("I stopped after $MAX_STEPS steps without finishing. Try a more specific request.")
+        } catch (e: Exception) {
+            store.finishTask(taskId, "error: ${e.message}")
+            listener.onError(e.message ?: e.toString())
+        }
+    }
+
+    private fun execute(taskId: String, call: JSONObject, listener: Listener): String {
+        val name = call.optString("name")
+        val argsText = call.optString("arguments", "{}")
+        val tool = tools.byName(name)
+        val started = System.currentTimeMillis()
+        if (tool == null) {
+            store.logAction(taskId, name, argsText, ActionStatus.FAILED, "unknown tool", 0)
+            return "Unknown tool $name."
+        }
+        listener.onStep(describe(name, argsText))
+        val result = try {
+            tool.run(JSONObject(argsText))
+        } catch (e: Exception) {
+            app.androidagent.tools.ToolResult(ActionStatus.FAILED, "Error: ${e.message}")
+        }
+        store.logAction(taskId, name, argsText, result.status, result.output.lineSequence().first(),
+            System.currentTimeMillis() - started)
+        return "[${result.status.name.lowercase()}] ${result.output}"
+    }
+
+    private fun describe(name: String, args: String): String {
+        val a = try { JSONObject(args) } catch (_: Exception) { JSONObject() }
+        return when (name) {
+            "open_app" -> "Opening ${a.optString("name")}"
+            "read_screen" -> "Reading the screen"
+            "tap" -> "Tapping"
+            "type_text" -> "Typing"
+            "scroll" -> "Scrolling"
+            "press" -> "Pressing ${a.optString("button")}"
+            "wait" -> "Waiting"
+            "remember" -> "Remembering that"
+            "recall" -> "Checking memory"
+            else -> name.replace('_', ' ').replaceFirstChar { it.uppercase() }
+        }
+    }
+
+    private fun messageText(item: JSONObject): String {
+        val content = item.optJSONArray("content") ?: return item.optString("content")
+        return (0 until content.length()).joinToString("") {
+            val part = content.getJSONObject(it)
+            if (part.optString("type") in setOf("output_text", "text")) part.optString("text") else ""
+        }
+    }
+
+    /** Screen dumps are large and go stale; keep only the two most recent in full. */
+    private fun compactOldScreens() {
+        val outputs = history.filter { it.optString("type") == "function_call_output" }
+        outputs.dropLast(2).forEach { item ->
+            val out = item.optString("output")
+            if (out.length > 600) item.put("output", out.lineSequence().first() + " (older screen omitted)")
+        }
+    }
+
+    /** Keeps requests small: drop the oldest turns, never splitting a call from its output. */
+    private fun trimHistory() {
+        while (history.size > MAX_HISTORY_ITEMS) {
+            history.removeAt(0)
+            while (history.isNotEmpty() && history[0].optString("type") == "function_call_output") history.removeAt(0)
+        }
+    }
+
+    private fun instructions(): String {
+        val now = ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm z"))
+        val memories = store.memories(limit = 40).joinToString("\n") { "- ${it.text}" }.ifBlank { "(none yet)" }
+        return """
+            You are Android Agent, a voice assistant that acts on the user's Android phone (${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}).
+            Now: $now.
+
+            How to act:
+            - Prefer direct tools (set_alarm, set_timer, call, compose_sms, navigate, open_url, web_search, etc.) over screen control. They are faster and more reliable.
+            - For anything else, use open_app, then read the screen and use tap, type_text, scroll and press. Element ids change after every screen change, so use the ids from the latest screen text.
+            - Tool results start with [verified], [dispatched] or [failed]. Dispatched means Android accepted it but the effect wasn't confirmed. If something failed, try another way once, then tell the user.
+            - Before sending a message or email, placing a call, deleting anything, buying anything or changing an account, say exactly what you'll do and ask the user to confirm, unless their request already clearly told you to do that exact thing.
+            - Never enter passwords, payment details or one-time codes. Ask the user to do it.
+            - Save lasting facts and preferences the user shares with remember. Use recall when a request depends on something about the user.
+
+            How to answer:
+            - Your answers are spoken aloud. Keep them to one or two short sentences, in plain words, with no markdown, lists or emoji.
+            - Report what you did and anything the user still needs to do.
+
+            What you know about the user:
+            $memories
+        """.trimIndent()
+    }
+
+    companion object {
+        private const val MAX_STEPS = 25
+        private const val MAX_HISTORY_ITEMS = 60
+    }
+}

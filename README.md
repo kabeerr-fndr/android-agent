@@ -30,6 +30,33 @@ Try direct app MCPs/APIs and deterministic Android intents before UI automation.
 
 No credentials, personal messages, tokens or device data belong in this repository. Do not copy upstream code before reviewing its license.
 
+## V1 app
+
+The `app/` module is a native Android app (Kotlin, no third-party libraries, minSdk 31):
+
+- **Sign in with ChatGPT** (OAuth with PKCE and a loopback redirect on `127.0.0.1`), or an OpenAI API key as a fallback.
+- **Voice:** Android's on-device speech recognizer and text-to-speech.
+- **Agent loop:** Responses API with function tools. Direct tools first (alarm, timer, call, SMS, email, maps, web, calendar, settings, flashlight, media), then screen control through an Accessibility service (read screen, tap, type, scroll, system buttons).
+- **Memory:** facts the agent saves, stored in SQLite on the phone, editable in the Memory screen.
+- **Reliability:** every action is logged as verified, dispatched or failed, plus a "Did it work?" rating per request. The Reliability screen shows success rates per tool.
+
+### Build
+
+Needs JDK 17 and the Android SDK (`platforms;android-36`). Put `sdk.dir=...` in `local.properties`. For a signed release build, add a `keystore.properties` (never committed) with `storeFile`, `storePassword`, `keyAlias` and `keyPassword`.
+
+```bash
+./gradlew :app:assembleRelease
+```
+
+Install with `adb install -r app/build/outputs/apk/release/app-release.apk`, or copy the APK to the phone and open it.
+
+### First run on the phone
+
+1. Allow microphone, contacts and phone permissions.
+2. Sign in with ChatGPT (Plus or Pro) in the browser, then tap "Return to Android Agent".
+3. Turn on "Android Agent actions" in Accessibility settings. For a sideloaded app, Android may first require App info > menu > "Allow restricted settings".
+4. Optional: Settings > Apps > Default apps > Digital assistant app > Android Agent, to open it with a long press of the power button.
+
 ## License
 
 Copyright (C) 2026 Aditya Painuli.
