@@ -74,6 +74,34 @@ class NotificationReader : NotificationListenerService() {
         }
     }
 
+    /** Keys of notifications still showing (only those can be replied to). */
+    fun activeKeys(): Set<String> = try {
+        activeNotifications?.map { it.key }?.toSet().orEmpty()
+    } catch (_: Exception) {
+        emptySet()
+    }
+
+    /**
+     * Finds a showing, replyable notification from [app] whose conversation title matches [name], for replying
+     * in the background instead of opening the app.
+     */
+    fun findReplyable(packages: Set<String>, name: String): String? {
+        val q = name.trim().lowercase().takeIf { it.length >= 2 } ?: return null
+        return try {
+            // Exact title only, and only when exactly one chat matches: "Ann" must never reply to "Joanna".
+            val matches = activeNotifications?.filter { sbn ->
+                if (sbn.packageName !in packages || replyAction(sbn.notification) == null) return@filter false
+                val e = sbn.notification.extras
+                val title = (e.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE) ?: e.getCharSequence(Notification.EXTRA_TITLE))
+                    ?.toString()?.trim()?.lowercase().orEmpty()
+                title == q
+            }.orEmpty()
+            matches.singleOrNull()?.key
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun replyAction(n: Notification): Notification.Action? =
         n.actions?.firstOrNull { a -> a.remoteInputs?.any { it.allowFreeFormInput } == true }
 

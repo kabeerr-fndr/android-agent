@@ -67,8 +67,12 @@ class Agent(
 
     fun reset() = history.clear()
 
-    fun run(request: String, listener: Listener) {
+    /** Clears a previous Stop. Called when a request is accepted, so a Stop pressed right after still counts. */
+    fun prepare() {
         cancelled = false
+    }
+
+    fun run(request: String, listener: Listener) {
         val taskId = UUID.randomUUID().toString()
         lastTaskId = taskId
         lastRequest = request
@@ -227,6 +231,10 @@ class Agent(
             Now: $now.
 
             How to act:
+            - Work in the background whenever possible: the user may have closed the app or locked the phone. Background tools (catch_up, send_sms, reply_to_notification, calendar, alarms, media, memory, connectors) never touch the screen. Screen steps wait for the phone to be unlocked, so use them only when there's no background way.
+            - For "anything urgent?", "catch me up" or "what did I miss": call catch_up (and search Gmail for unread important mail if connected). Lead with what needs action or a reply, then anything time-sensitive today, then a one-line rest. Mention who and what, briefly.
+            - To reply to a message: reply_to_notification with its reply key when there is one. For WhatsApp otherwise use whatsapp_message with the person's name (it replies through their notification when one is showing). For texts use send_sms.
+            - If you need something from the user to continue, ask one short question as your answer. They can reply from the notification.
             - Prefer direct tools (set_alarm, set_timer, call, compose_sms, whatsapp_message, navigate, open_url, web_search, etc.) over screen control. They are faster and more reliable.
             - For WhatsApp messages always use find_contact then whatsapp_message. Only fall back to screen control if that fails.
             - When using screen control, don't give up after one tap: check the new screen, and if it isn't what you expected, press back and try another element.

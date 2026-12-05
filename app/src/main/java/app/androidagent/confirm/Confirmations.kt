@@ -24,6 +24,12 @@ enum class ConfirmResult { APPROVED, DECLINED, TIMED_OUT, UNAVAILABLE }
  * the main screen. [show] is called on the main thread and must call [answer] exactly once.
  */
 interface ConfirmHost {
+    /** How long to wait for an answer. Notifications wait longer: the user may be away from the phone. */
+    val timeoutSeconds: Long get() = 90
+
+    /** False when this host can't reach the user right now (e.g. notifications are turned off). */
+    val available: Boolean get() = true
+
     fun show(request: ConfirmRequest, answer: (Boolean) -> Unit, dismiss: Handle)
 
     /** Lets the caller take the card down when it times out or the run is stopped. */
@@ -45,7 +51,6 @@ interface ConfirmVoice {
  */
 object Confirmations {
     private const val TAG = "Confirm"
-    private const val TIMEOUT_S = 90L
 
     private val main = Handler(Looper.getMainLooper())
     private val hosts = mutableListOf<ConfirmHost>()
@@ -58,15 +63,23 @@ object Confirmations {
     /** The screen overlay from the accessibility service. Preferred: it shows over whatever app is open. */
     @Volatile var overlay: ConfirmHost? = null
 
+    /** Heads-up notification, for when the screen is off or locked. */
+    @Volatile var notifications: ConfirmHost? = null
+    /** Whether the user can see an on-screen card right now (screen on and unlocked). */
+    @Volatile var userLooking: () -> Boolean = { true }
+
     /** Fallback hosts (the main screen while it's open); the latest registered wins. */
     @Synchronized fun register(host: ConfirmHost) { hosts.remove(host); hosts.add(host) }
     @Synchronized fun unregister(host: ConfirmHost) { hosts.remove(host) }
-    @Synchronized private fun currentHost(): ConfirmHost? = overlay ?: hosts.lastOrNull()
+    @Synchronized private fun currentHost(): ConfirmHost? =
+        (if (!userLooking()) notifications else hosts.lastOrNull() ?: overlay ?: notifications)?.takeIf { it.available }
 
     /** Blocks the calling (agent) thread until the user answers. Never call from the main thread. */
     fun ask(request: ConfirmRequest): ConfirmResult {
         check(Looper.myLooper() != Looper.getMainLooper()) { "Confirmations.ask blocks; call it off the main thread" }
         val host = currentHost() ?: return ConfirmResult.UNAVAILABLE
+        // Speak only when the question is on screen: never out loud from a pocket.
+        val speak = voiceEnabled && host !== notifications
         val latch = CountDownLatch(1)
         val result = AtomicReference<ConfirmResult?>(null)
         val handle = ConfirmHost.Handle()
@@ -82,11 +95,11 @@ object Confirmations {
         cancelPending = { finish(ConfirmResult.DECLINED) }
         main.post {
             host.show(request, { ok -> finish(if (ok) ConfirmResult.APPROVED else ConfirmResult.DECLINED) }, handle)
-            if (voiceEnabled) voice?.ask("${request.title} Say yes or no.") { ok ->
+            if (speak) voice?.ask("${request.title} Say yes or no.") { ok ->
                 finish(if (ok) ConfirmResult.APPROVED else ConfirmResult.DECLINED)
             }
         }
-        if (!latch.await(TIMEOUT_S, TimeUnit.SECONDS)) finish(ConfirmResult.TIMED_OUT)
+        if (!latch.await(host.timeoutSeconds, TimeUnit.SECONDS)) finish(ConfirmResult.TIMED_OUT)
         pending.set(null)
         cancelPending = null
         val answer = result.get() ?: ConfirmResult.TIMED_OUT

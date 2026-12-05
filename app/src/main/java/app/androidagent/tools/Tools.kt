@@ -112,7 +112,7 @@ class PhoneTools(private val context: Context, private val store: Store) {
                     ConfirmRequest("Send a WhatsApp message to $who?", "\u201C${a.getString("text")}\u201D\n\nTo ${a.getString("number")}", "Send")
                 }
             }) { a ->
-            whatsappMessage(a.getString("number"), a.getString("text"), a.getBoolean("send"))
+            whatsappMessage(a.getString("number"), a.getString("text"), a.getBoolean("send"), a.optString("name").takeIf { it.isNotBlank() })
         },
 
         Tool("compose_email", "Open the email app with a draft filled in.",
@@ -296,6 +296,7 @@ class PhoneTools(private val context: Context, private val store: Store) {
         intent: Intent, success: String, expectPackage: String? = null, expectUi: Boolean = false,
     ): ToolResult {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (expectUi && !BackgroundTools.awaitScreen(context)) return ToolResult(ActionStatus.FAILED, BackgroundTools.LOCKED)
         return try {
             context.startActivity(intent)
             val service = a11y
@@ -327,11 +328,20 @@ class PhoneTools(private val context: Context, private val store: Store) {
         return if (digits.startsWith(code) && digits.length > 10) digits else code + digits
     }
 
-    private fun whatsappMessage(number: String, text: String, send: Boolean): ToolResult {
+    private fun whatsappMessage(number: String, text: String, send: Boolean, name: String?): ToolResult {
         val pkg = listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull {
             context.packageManager.getLaunchIntentForPackage(it) != null
         } ?: return ToolResult(ActionStatus.FAILED, "WhatsApp isn't installed.")
         val digits = internationalDigits(number)
+        // Background path first: reply through their notification if one is showing. WhatsApp never opens.
+        if (send && !name.isNullOrBlank()) {
+            val reader = NotificationReader.instance
+            val key = reader?.findReplyable(setOf("com.whatsapp", "com.whatsapp.w4b"), name)
+            if (reader != null && key != null && reader.reply(key, text) == null) {
+                return ToolResult(ActionStatus.DISPATCHED, "Sent to $name in the background, through their WhatsApp notification.")
+            }
+        }
+        if (!BackgroundTools.awaitScreen(context)) return ToolResult(ActionStatus.FAILED, BackgroundTools.LOCKED)
         val uri = Uri.parse("https://api.whatsapp.com/send?phone=$digits&text=" + Uri.encode(text))
         try {
             context.startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -653,12 +663,14 @@ class PhoneTools(private val context: Context, private val store: Store) {
 
     private fun readScreen(): ToolResult {
         val s = a11y ?: return ToolResult(ActionStatus.FAILED, NO_A11Y)
+        if (!BackgroundTools.awaitScreen(context)) return ToolResult(ActionStatus.FAILED, BackgroundTools.LOCKED)
         val text = s.readScreen()
         return ToolResult(if (text.startsWith("Screen unavailable")) ActionStatus.FAILED else ActionStatus.VERIFIED, text)
     }
 
     private fun uiAction(label: String, action: (AgentAccessibilityService) -> Boolean): ToolResult {
         val s = a11y ?: return ToolResult(ActionStatus.FAILED, NO_A11Y)
+        if (!BackgroundTools.awaitScreen(context)) return ToolResult(ActionStatus.FAILED, BackgroundTools.LOCKED)
         val before = s.readScreen()
         if (!action(s)) return ToolResult(ActionStatus.FAILED, "The $label didn't work. Read the screen again; the element ids may have changed.")
         s.awaitSettle()
@@ -670,6 +682,7 @@ class PhoneTools(private val context: Context, private val store: Store) {
 
     private fun typeText(id: Int, text: String): ToolResult {
         val s = a11y ?: return ToolResult(ActionStatus.FAILED, NO_A11Y)
+        if (!BackgroundTools.awaitScreen(context)) return ToolResult(ActionStatus.FAILED, BackgroundTools.LOCKED)
         if (!s.typeText(id, text)) return ToolResult(ActionStatus.FAILED, "Couldn't type into element $id. Is it editable?")
         s.awaitSettle(1200)
         val actual = s.node(id)?.text?.toString()

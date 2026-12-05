@@ -72,6 +72,9 @@ object AppLinks {
                 }
             }
         }
+        if (!app.androidagent.tools.BackgroundTools.awaitScreen(context)) {
+            return ToolResult(ActionStatus.FAILED, app.androidagent.tools.BackgroundTools.LOCKED)
+        }
         return try {
             context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             val s = AgentAccessibilityService.instance

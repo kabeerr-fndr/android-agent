@@ -32,13 +32,9 @@ import app.androidagent.confirm.Confirmations
 import app.androidagent.agent.Agent
 import app.androidagent.auth.ChatGptAuth
 import app.androidagent.llm.ResponsesClient
-import app.androidagent.mcp.McpClient
-import app.androidagent.mcp.McpTools
 import app.androidagent.notify.NotificationReader
-import app.androidagent.routes.AppLinks
-import app.androidagent.routes.RouteTools
+import app.androidagent.runtime.AgentRuntime
 import app.androidagent.store.Store
-import app.androidagent.tools.PhoneTools
 import app.androidagent.voice.Voice
 import app.androidagent.voice.VoiceSessionService
 import app.androidagent.voice.WhisperEngine
@@ -46,6 +42,7 @@ import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
 
+    private lateinit var runtime: AgentRuntime
     private lateinit var auth: ChatGptAuth
     private lateinit var llm: ResponsesClient
     private lateinit var agent: Agent
@@ -61,7 +58,38 @@ class MainActivity : Activity() {
     private lateinit var stopButton: Button
     private lateinit var statusView: TextView
 
-    @Volatile private var busy = false
+    private val busy: Boolean get() = runtime.busy
+    /** The request this screen just sent, so its bubble isn't added twice when the run starts. */
+    private var localRequest: String? = null
+
+    /** Mirrors runs from anywhere (this screen, a notification reply, the widget) into the transcript. */
+    private val observer = object : AgentRuntime.Observer {
+        override fun onStart(request: String, fromVoice: Boolean) {
+            if (request != localRequest) addBubble(request, fromUser = true)
+            localRequest = null
+            showBusy()
+        }
+
+        override fun onStep(text: String) {
+            setStatus(text)
+            addBubble(text, system = true)
+        }
+
+        override fun onAnswer(taskId: String?, text: String, fromVoice: Boolean) {
+            finishRun()
+            addBubble(text)
+            taskId?.let { addFeedback(it) }
+            if (fromVoice && voiceTurn) speakAnswer(text) else endVoiceSession()
+        }
+
+        override fun onError(taskId: String?, text: String) {
+            finishRun()
+            addBubble(text, system = true)
+            taskId?.let { addFeedback(it) }
+            endVoiceSession()
+            refreshSetup()
+        }
+    }
     private var speakReplies = true
     /** After a spoken reply, listen again without a tap, until the user goes quiet. */
     private var handsFree = false
@@ -116,13 +144,11 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        store = Store.get(this)
-        auth = ChatGptAuth(this)
-        llm = ResponsesClient(this, auth)
-        val phoneTools = PhoneTools(applicationContext, store)
-        val mcpTools = McpTools(McpClient(applicationContext))
-        val fastTools = listOf(AppLinks.tool(applicationContext), RouteTools.tool(applicationContext, store))
-        agent = Agent(llm, { phoneTools.all + fastTools + mcpTools.tools() }, store)
+        runtime = AgentRuntime.get(this)
+        store = runtime.store
+        auth = runtime.auth
+        llm = runtime.llm
+        agent = runtime.agent
         voice = Voice(this)
         speakReplies = prefs.getBoolean("speak_replies", true)
         handsFree = prefs.getBoolean("hands_free", false)
@@ -131,6 +157,8 @@ class MainActivity : Activity() {
         if (voice.usingWhisper) WhisperEngine.warmUp(applicationContext)
         Confirmations.voice = confirmVoice
         buildUi()
+        runtime.addObserver(observer)
+        if (runtime.busy) showBusy()
         requestBasicPermissions()
         handleIntent(intent)
     }
@@ -144,6 +172,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         visible = true
+        runtime.uiVisible = true
         Confirmations.register(dialogHost)
         AgentAccessibilityService.instance?.overlay?.hideStatus()
         refreshSetup()
@@ -151,11 +180,13 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         visible = false
+        runtime.uiVisible = false
         Confirmations.unregister(dialogHost)
         super.onPause()
     }
 
     override fun onDestroy() {
+        runtime.removeObserver(observer)
         if (Confirmations.voice === confirmVoice) Confirmations.voice = null
         AgentAccessibilityService.instance?.overlay?.hideStatus()
         VoiceSessionService.stop(this)
@@ -382,7 +413,7 @@ class MainActivity : Activity() {
     // --- actions ---
 
     private fun stopEverything() {
-        agent.stop()
+        runtime.stop()
         voice.stopSpeaking()
         voice.stopListening()
         voiceTurn = false
@@ -394,7 +425,7 @@ class MainActivity : Activity() {
     private fun requestBasicPermissions() {
         val wanted = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE,
             Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR,
-            Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.SEND_SMS)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (wanted.isNotEmpty()) requestPermissions(wanted.toTypedArray(), 1)
     }
@@ -656,41 +687,21 @@ class MainActivity : Activity() {
         if (busy) return
         if (!auth.isSignedIn) { setStatus("Sign in first."); return }
         if (!bubbleShown) addBubble(text, fromUser = true)
-        Confirmations.voiceEnabled = fromVoice
-        busy = true
+        localRequest = text
+        if (!runtime.submit(text, fromVoice)) {
+            localRequest = null
+            setStatus("Still working on the last request.")
+        }
+    }
+
+    private fun showBusy() {
         stopButton.visibility = View.VISIBLE
         micButton.isEnabled = false
-        setStatus("Thinking")
-        thread(name = "agent") {
-            agent.run(text, object : Agent.Listener {
-                override fun onStep(text: String) = runOnUiThread {
-                    setStatus(text)
-                    addBubble(text, system = true)
-                    // While the agent works in another app, show progress and a Stop button over it.
-                    if (!visible) AgentAccessibilityService.instance?.overlay?.showStatus(text) { stopEverything() }
-                }
-
-                override fun onAnswer(text: String) = runOnUiThread {
-                    finishRun()
-                    addBubble(text)
-                    agent.lastTaskId?.let { addFeedback(it) }
-                    speakAnswer(text)
-                }
-
-                override fun onError(text: String) = runOnUiThread {
-                    finishRun()
-                    addBubble(text, system = true)
-                    agent.lastTaskId?.let { addFeedback(it) }
-                    endVoiceSession()
-                    refreshSetup()
-                }
-            })
-        }
+        setStatus(runtime.status.ifBlank { "Thinking" })
     }
 
     private fun finishRun() {
         AgentAccessibilityService.instance?.overlay?.hideStatus()
-        busy = false
         stopButton.visibility = View.GONE
         micButton.isEnabled = true
         setStatus("")

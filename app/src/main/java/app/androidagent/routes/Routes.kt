@@ -138,6 +138,9 @@ class RouteRunner(private val context: Context, private val store: Store) {
     fun run(routeId: Long, values: JSONObject): ToolResult {
         val s = a11y ?: return ToolResult(ActionStatus.FAILED, PhoneTools.NO_A11Y)
         val route = store.route(routeId) ?: return ToolResult(ActionStatus.FAILED, "No saved route $routeId.")
+        if (!app.androidagent.tools.BackgroundTools.awaitScreen(context)) {
+            return ToolResult(ActionStatus.FAILED, app.androidagent.tools.BackgroundTools.LOCKED)
+        }
         val steps = JSONArray(route.steps)
         val params = JSONArray(route.params)
         val missing = (0 until params.length()).map { params.getJSONObject(it).getString("name") }.filter { !values.has(it) }
