@@ -15,6 +15,7 @@ import android.provider.ContactsContract
 import android.provider.Settings
 import android.view.KeyEvent
 import app.androidagent.a11y.AgentAccessibilityService
+import app.androidagent.confirm.ConfirmRequest
 import app.androidagent.notify.NotificationReader
 import app.androidagent.store.ActionStatus
 import app.androidagent.store.Store
@@ -31,6 +32,8 @@ class Tool(
     val name: String,
     val description: String,
     val parameters: JSONObject,
+    /** For risky actions: what to ask the user before [run]. Null (or a null result) means no confirmation. */
+    val confirm: ((JSONObject) -> ConfirmRequest?)? = null,
     val run: (JSONObject) -> ToolResult,
 ) {
     fun schema(): JSONObject = JSONObject()
@@ -85,7 +88,11 @@ class PhoneTools(private val context: Context, private val store: Store) {
             params("name" to str("Contact name or part of it"))) { a -> findContact(a.getString("name")) },
 
         Tool("call", "Place a phone call. Use find_contact first if you only have a name.",
-            params("number" to str("Phone number"))) { a -> call(a.getString("number")) },
+            params("number" to str("Phone number"), "name" to str("Who is being called, if known"), optional = setOf("name")),
+            confirm = { a ->
+                val who = a.optString("name").takeIf { it.isNotBlank() }
+                ConfirmRequest("Call ${who ?: a.getString("number")}?", listOfNotNull(who, a.getString("number")).joinToString("\n"), "Call")
+            }) { a -> call(a.getString("number")) },
 
         Tool("compose_sms", "Open the messaging app with a text message filled in. The user, or a tap on the send button, sends it.",
             params("number" to str("Phone number"), "body" to str("Message text"))) { a ->
@@ -97,7 +104,14 @@ class PhoneTools(private val context: Context, private val store: Store) {
             "Send a WhatsApp message to a phone number. Opens the chat with the text filled in, and taps Send when send is true. " +
                 "Use find_contact first to get the number. Much more reliable than navigating WhatsApp by screen.",
             params("number" to str("Phone number, with country code if known"), "text" to str("Message text"),
-                "send" to bool("true to send it, false to only fill it in"))) { a ->
+                "send" to bool("true to send it, false to only fill it in"),
+                "name" to str("Recipient's name, if known"), optional = setOf("name")),
+            confirm = { a ->
+                if (!a.getBoolean("send")) null else {
+                    val who = a.optString("name").takeIf { it.isNotBlank() } ?: a.getString("number")
+                    ConfirmRequest("Send a WhatsApp message to $who?", "\u201C${a.getString("text")}\u201D\n\nTo ${a.getString("number")}", "Send")
+                }
+            }) { a ->
             whatsappMessage(a.getString("number"), a.getString("text"), a.getBoolean("send"))
         },
 
@@ -148,8 +162,11 @@ class PhoneTools(private val context: Context, private val store: Store) {
                 "description" to str("Optional notes"), "all_day" to bool("true for an all-day event"),
                 optional = setOf("end", "location", "description", "all_day"))) { a -> calendarAdd(a) },
 
-        Tool("calendar_delete_event", "Delete a calendar event by the id from calendar_events. Confirm with the user first.",
-            params("event_id" to int("Event id"))) { a -> calendarDelete(a.getLong("event_id")) },
+        Tool("calendar_delete_event", "Delete a calendar event by the id from calendar_events.",
+            params("event_id" to int("Event id")),
+            confirm = { a -> ConfirmRequest("Delete this event?", eventSummary(a.getLong("event_id")), "Delete") }) { a ->
+            calendarDelete(a.getLong("event_id"))
+        },
 
         Tool("uber_ride", "Open Uber with the pickup and destination filled in. The user chooses the ride type and confirms the fare.",
             params("destination" to str("Destination address or place name"),
@@ -167,7 +184,12 @@ class PhoneTools(private val context: Context, private val store: Store) {
 
         Tool("reply_to_notification", "Reply to a message notification through its reply button, without opening the app. " +
             "Only works while the notification is still showing.",
-            params("key" to str("Notification key from read_notifications"), "text" to str("Reply text"))) { a ->
+            params("key" to str("Notification key from read_notifications"), "text" to str("Reply text")),
+            confirm = { a ->
+                val n = store.notificationByKey(a.getString("key"))
+                ConfirmRequest("Reply to ${n?.title?.ifBlank { null } ?: "this message"}${n?.let { " on ${it.app}" }.orEmpty()}?",
+                    "\u201C${a.getString("text")}\u201D", "Send")
+            }) { a ->
             val reader = NotificationReader.instance
                 ?: return@Tool ToolResult(ActionStatus.FAILED, NO_NOTIF)
             val err = reader.reply(a.getString("key"), a.getString("text"))
@@ -177,11 +199,15 @@ class PhoneTools(private val context: Context, private val store: Store) {
 
         Tool("get_location", "Get the phone's current location and address.", params()) { _ -> location() },
 
-        Tool("upi_pay", "Open a UPI app with a payment filled in. The user reviews it and enters their UPI PIN to pay; nothing is paid without that. " +
-            "Always confirm the payee and amount with the user before calling this.",
+        Tool("upi_pay", "Open a UPI app with a payment filled in. The user reviews it and enters their UPI PIN to pay; nothing is paid without that.",
             params("upi_id" to str("Payee UPI ID (VPA), like name@okbank"), "name" to str("Payee name"),
                 "amount" to str("Amount in rupees, like 250 or 250.50"), "note" to str("Optional payment note"),
-                optional = setOf("note"))) { a -> upiPay(a.getString("upi_id"), a.getString("name"), a.getString("amount"), a.optString("note")) },
+                optional = setOf("note")),
+            confirm = { a ->
+                ConfirmRequest("Pay \u20B9${a.getString("amount")} to ${a.getString("name")}?",
+                    listOfNotNull(a.getString("upi_id"), a.optString("note").takeIf { it.isNotBlank() }).joinToString("\n") +
+                        "\n\nYou'll enter your UPI PIN in your payment app.", "Continue")
+            }) { a -> upiPay(a.getString("upi_id"), a.getString("name"), a.getString("amount"), a.optString("note")) },
 
         Tool("zomato", "Open Zomato, optionally searching for a dish or restaurant. Use screen control after this to browse; " +
             "the user places and pays for the order themselves.",
@@ -205,7 +231,8 @@ class PhoneTools(private val context: Context, private val store: Store) {
             params()) { _ -> readScreen() },
 
         Tool("tap", "Tap a screen element by its [id] from the latest read_screen.",
-            params("id" to int("Element id"))) { a -> uiAction("tap") { it.tap(a.getInt("id")) } },
+            params("id" to int("Element id")),
+            confirm = { a -> riskyTap(a11y?.labelOf(a.getInt("id"))) }) { a -> uiAction("tap") { it.tap(a.getInt("id")) } },
 
         Tool("type_text", "Replace the text in an editable element.",
             params("id" to int("Editable element id"), "text" to str("Text to enter"))) { a -> typeText(a.getInt("id"), a.getString("text")) },
@@ -612,6 +639,16 @@ class PhoneTools(private val context: Context, private val store: Store) {
         return ToolResult(if (verified) ActionStatus.VERIFIED else ActionStatus.DISPATCHED, "Sent $action.")
     }
 
+    private fun eventSummary(eventId: Long): String = try {
+        context.contentResolver.query(
+            android.content.ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId),
+            arrayOf(CalendarContract.Events.TITLE, CalendarContract.Events.DTSTART, CalendarContract.Events.ALL_DAY), null, null, null,
+        )?.use { c -> if (c.moveToFirst()) "${c.getString(0)}\n${fmt(c.getLong(1), c.getInt(2) == 1)}" else null }
+            ?: "Event $eventId"
+    } catch (_: SecurityException) {
+        "Event $eventId"
+    }
+
     private fun readScreenText(): String = a11y?.readScreen() ?: NO_A11Y
 
     private fun readScreen(): ToolResult {
@@ -641,6 +678,20 @@ class PhoneTools(private val context: Context, private val store: Store) {
     }
 
     companion object {
+        private val RISKY_TAP = Regex(
+            "\\b(send|pay|pay now|buy|buy now|place order|order now|checkout|check out|delete|remove|confirm|submit|post|publish|" +
+                "book|book now|transfer|unsubscribe|uninstall|sign out|log out|logout|proceed to pay|share|follow|unfollow|block|report)\\b",
+            RegexOption.IGNORE_CASE)
+
+        /** Taps on buttons that send, pay, buy, delete or publish need the user's OK, wherever the agent finds them. */
+        fun riskyTap(label: String?): ConfirmRequest? {
+            val l = label?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val word = RISKY_TAP.find(l)?.value ?: return null
+            val app = AgentAccessibilityService.instance?.foregroundAppLabel()
+            return ConfirmRequest("Tap \u201C${l.take(60)}\u201D?", "The agent wants to tap \u201C${l.take(200)}\u201D" +
+                (app?.let { " in $it" } ?: "") + ".", word.replaceFirstChar { it.uppercase() })
+        }
+
         private val COUNTRY_CODES = mapOf(
             "in" to "91", "us" to "1", "ca" to "1", "gb" to "44", "au" to "61", "ae" to "971", "sg" to "65",
             "de" to "49", "fr" to "33", "it" to "39", "es" to "34", "nl" to "31", "br" to "55", "id" to "62",

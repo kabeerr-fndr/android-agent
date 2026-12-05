@@ -25,15 +25,23 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import app.androidagent.a11y.AgentAccessibilityService
+import app.androidagent.confirm.ConfirmHost
+import app.androidagent.confirm.ConfirmRequest
+import app.androidagent.confirm.ConfirmVoice
+import app.androidagent.confirm.Confirmations
 import app.androidagent.agent.Agent
 import app.androidagent.auth.ChatGptAuth
 import app.androidagent.llm.ResponsesClient
 import app.androidagent.mcp.McpClient
 import app.androidagent.mcp.McpTools
 import app.androidagent.notify.NotificationReader
+import app.androidagent.routes.AppLinks
+import app.androidagent.routes.RouteTools
 import app.androidagent.store.Store
 import app.androidagent.tools.PhoneTools
 import app.androidagent.voice.Voice
+import app.androidagent.voice.VoiceSessionService
+import app.androidagent.voice.WhisperEngine
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
@@ -55,6 +63,56 @@ class MainActivity : Activity() {
 
     @Volatile private var busy = false
     private var speakReplies = true
+    /** After a spoken reply, listen again without a tap, until the user goes quiet. */
+    private var handsFree = false
+    /** The current conversation turn started by voice: answer by voice, confirm by voice. */
+    private var voiceTurn = false
+    private var visible = false
+    private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+
+    /** Fallback confirmation dialog, used while this screen is open and screen control is off. */
+    private val dialogHost = object : ConfirmHost {
+        override fun show(request: ConfirmRequest, answer: (Boolean) -> Unit, dismiss: ConfirmHost.Handle) {
+            var answered = false
+            val dialog = AlertDialog.Builder(this@MainActivity)
+                .setTitle(request.title)
+                .setMessage(request.details)
+                .setPositiveButton(request.action) { _, _ -> if (!answered) { answered = true; answer(true) } }
+                .setNegativeButton("Cancel") { _, _ -> if (!answered) { answered = true; answer(false) } }
+                .setOnCancelListener { if (!answered) { answered = true; answer(false) } }
+                .show()
+            dismiss.onDismiss = { answered = true; dialog.dismiss() }
+        }
+    }
+
+    /** Speaks the confirmation question and listens for yes or no, asking once more if the answer is unclear. */
+    private val confirmVoice = object : ConfirmVoice {
+        override fun ask(question: String, heard: (Boolean) -> Unit) {
+            voice.stopListening()
+            voice.speak(question) { listenForAnswer(heard, triesLeft = 2) }
+        }
+
+        private fun listenForAnswer(heard: (Boolean) -> Unit, triesLeft: Int) {
+            voice.listen(object : Voice.Listener {
+                override fun onPartial(text: String) = Unit
+                override fun onFinal(text: String) {
+                    val yes = Confirmations.parseYesNo(text)
+                    when {
+                        yes != null -> heard(yes)
+                        triesLeft > 1 -> voice.speak("Sorry, yes or no?") { listenForAnswer(heard, triesLeft - 1) }
+                    }
+                }
+                override fun onListenError(message: String) {
+                    if (triesLeft > 1) listenForAnswer(heard, triesLeft - 1)
+                }
+            })
+        }
+
+        override fun stop() {
+            voice.stopSpeaking()
+            voice.stopListening()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,8 +121,15 @@ class MainActivity : Activity() {
         llm = ResponsesClient(this, auth)
         val phoneTools = PhoneTools(applicationContext, store)
         val mcpTools = McpTools(McpClient(applicationContext))
-        agent = Agent(llm, { phoneTools.all + mcpTools.tools() }, store)
+        val fastTools = listOf(AppLinks.tool(applicationContext), RouteTools.tool(applicationContext, store))
+        agent = Agent(llm, { phoneTools.all + fastTools + mcpTools.tools() }, store)
         voice = Voice(this)
+        speakReplies = prefs.getBoolean("speak_replies", true)
+        handsFree = prefs.getBoolean("hands_free", false)
+        voice.useWhisper = prefs.getBoolean("whisper", false)
+        voice.interruptByVoice = prefs.getBoolean("interrupt_by_voice", false)
+        if (voice.usingWhisper) WhisperEngine.warmUp(applicationContext)
+        Confirmations.voice = confirmVoice
         buildUi()
         requestBasicPermissions()
         handleIntent(intent)
@@ -78,10 +143,22 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        visible = true
+        Confirmations.register(dialogHost)
+        AgentAccessibilityService.instance?.overlay?.hideStatus()
         refreshSetup()
     }
 
+    override fun onPause() {
+        visible = false
+        Confirmations.unregister(dialogHost)
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        if (Confirmations.voice === confirmVoice) Confirmations.voice = null
+        AgentAccessibilityService.instance?.overlay?.hideStatus()
+        VoiceSessionService.stop(this)
         voice.shutdown()
         super.onDestroy()
     }
@@ -192,12 +269,7 @@ class MainActivity : Activity() {
             textSize = 18f
             minHeight = dp(64)
         }
-        stopButton = button("Stop") {
-            agent.cancelled = true
-            voice.stopSpeaking()
-            voice.stopListening()
-            setStatus("Stopping")
-        }.apply { visibility = View.GONE }
+        stopButton = button("Stop") { stopEverything() }.apply { visibility = View.GONE }
         controls.addView(micButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         controls.addView(stopButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             .apply { marginStart = dp(8) })
@@ -287,9 +359,10 @@ class MainActivity : Activity() {
         row.addView(label)
         fun rate(worked: Boolean) {
             store.rateTask(taskId, worked)
+            val saved = if (worked) agent.saveRoute(this, taskId) else null
             row.removeAllViews()
             row.addView(TextView(this).apply {
-                text = if (worked) "Marked as worked." else "Marked as failed."
+                text = if (worked) "Marked as worked." + (saved?.let { " $it" } ?: "") else "Marked as failed."
                 textSize = 13f
                 setTextColor(Color.GRAY)
             })
@@ -308,8 +381,18 @@ class MainActivity : Activity() {
 
     // --- actions ---
 
+    private fun stopEverything() {
+        agent.stop()
+        voice.stopSpeaking()
+        voice.stopListening()
+        voiceTurn = false
+        VoiceSessionService.stop(this)
+        AgentAccessibilityService.instance?.overlay?.hideStatus()
+        setStatus("Stopping")
+    }
+
     private fun requestBasicPermissions() {
-        val wanted = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE,
+        val wanted = arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS, Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE,
             Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR,
             Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
             .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
@@ -355,9 +438,17 @@ class MainActivity : Activity() {
     }
 
     private fun showSettings() {
+        val whisperLabel = when {
+            !WhisperEngine.supported -> "Speech recognition: phone's recognizer (on-device model not supported here)"
+            voice.useWhisper && WhisperEngine.isDownloaded(this) -> "Speech recognition: on-device Whisper"
+            else -> "Speech recognition: phone's recognizer. Tap to use on-device Whisper"
+        }
         val options = arrayOf(
             "Model: ${llm.model ?: "automatic"}",
             if (speakReplies) "Spoken replies: on" else "Spoken replies: off",
+            whisperLabel,
+            if (handsFree) "Hands-free conversation: on" else "Hands-free conversation: off",
+            if (voice.interruptByVoice) "Interrupt by talking (beta): on" else "Interrupt by talking (beta): off",
             "Sign out",
         )
         AlertDialog.Builder(this)
@@ -365,11 +456,85 @@ class MainActivity : Activity() {
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> pickModel()
-                    1 -> { speakReplies = !speakReplies; setStatus(if (speakReplies) "Spoken replies on" else "Spoken replies off") }
-                    2 -> { auth.signOut(); llm.model = null; agent.reset(); refreshSetup() }
+                    1 -> {
+                        speakReplies = !speakReplies
+                        prefs.edit().putBoolean("speak_replies", speakReplies).apply()
+                        setStatus(if (speakReplies) "Spoken replies on" else "Spoken replies off")
+                    }
+                    2 -> toggleWhisper()
+                    3 -> {
+                        handsFree = !handsFree
+                        prefs.edit().putBoolean("hands_free", handsFree).apply()
+                        setStatus(if (handsFree) "Hands-free on: I'll keep listening after each reply until you go quiet" else "Hands-free off")
+                    }
+                    4 -> {
+                        if (!voice.canInterruptByVoice) {
+                            setStatus("This phone has no echo cancellation, so interrupting by talking isn't available. Tap the button instead.")
+                            return@setItems
+                        }
+                        voice.interruptByVoice = !voice.interruptByVoice
+                        prefs.edit().putBoolean("interrupt_by_voice", voice.interruptByVoice).apply()
+                        setStatus(if (voice.interruptByVoice) "Talk over my replies to interrupt" else "Interrupt by talking off. Tap the button to interrupt")
+                    }
+                    5 -> { auth.signOut(); llm.model = null; agent.reset(); refreshSetup() }
                 }
             }
             .show()
+    }
+
+    private fun toggleWhisper() {
+        if (!WhisperEngine.supported) {
+            setStatus("The on-device speech model needs a 64-bit ARM phone.")
+            return
+        }
+        if (voice.useWhisper && WhisperEngine.isDownloaded(this)) {
+            AlertDialog.Builder(this)
+                .setMessage("Switch back to the phone's speech recognizer? The downloaded model is kept unless you delete it.")
+                .setPositiveButton("Switch") { _, _ -> setWhisper(false) }
+                .setNeutralButton("Switch and delete model") { _, _ -> setWhisper(false); WhisperEngine.delete(this) }
+                .setNegativeButton("Cancel", null)
+                .show()
+            return
+        }
+        if (WhisperEngine.isDownloaded(this)) {
+            setWhisper(true)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Download the speech model?")
+            .setMessage("Whisper turns speech into text on this phone, offline, and handles accents and mixed Hindi and English " +
+                "better. It's a one-time ${WhisperEngine.MODEL_MB} MB download. Wi-Fi recommended.")
+            .setPositiveButton("Download") { _, _ -> downloadWhisper() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun downloadWhisper() {
+        val progress = TextView(this).apply {
+            text = "Starting…"
+            textSize = 15f
+            setPadding(dp(24), dp(16), dp(24), dp(8))
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("Downloading speech model").setView(progress).setCancelable(false).show()
+        thread(name = "model-download") {
+            val error = WhisperEngine.download(applicationContext) { pct -> runOnUiThread { progress.text = "$pct%" } }
+            runOnUiThread {
+                dialog.dismiss()
+                if (error == null) {
+                    setWhisper(true)
+                    addBubble("On-device speech model ready.", system = true)
+                } else {
+                    addBubble(error, system = true)
+                }
+            }
+        }
+    }
+
+    private fun setWhisper(on: Boolean) {
+        voice.useWhisper = on
+        prefs.edit().putBoolean("whisper", on).apply()
+        if (on) WhisperEngine.warmUp(applicationContext) else WhisperEngine.releaseAsync()
+        setStatus(if (on) "Using on-device Whisper" else "Using the phone's speech recognizer")
     }
 
     private fun pickModel() {
@@ -391,16 +556,55 @@ class MainActivity : Activity() {
     }
 
     private fun toggleListening() {
-        if (voice.listening) {
-            voice.stopListening()
-            micButton.text = "Tap to talk"
-            setStatus("")
-        } else {
-            startListening()
+        when {
+            voice.speaking -> {
+                // Tap while the reply is playing: cut it off and listen.
+                voice.stopSpeaking()
+                startListening()
+            }
+            voice.listening && voice.usingWhisper -> {
+                // Tap while talking: stop recording now and transcribe.
+                if (!voice.finishListening()) { voice.stopListening(); idleMic() }
+            }
+            voice.listening -> {
+                voice.stopListening()
+                idleMic()
+                setStatus("")
+                endVoiceSession()
+            }
+            else -> startListening()
         }
     }
 
-    private fun startListening() {
+    private fun idleMic() {
+        micButton.text = "Tap to talk"
+    }
+
+    /** Listener for one spoken request. The bubble appears once speech is heard. [auto]: hands-free follow-up. */
+    private fun requestListener(auto: Boolean): Voice.Listener {
+        var live: TextView? = null
+        fun bubble() = live ?: addBubble("...", fromUser = true).also { live = it }
+        return object : Voice.Listener {
+            override fun onPartial(text: String) { bubble().text = text }
+            override fun onTranscribing() {
+                setStatus("Transcribing")
+                micButton.text = "Transcribing…"
+            }
+            override fun onFinal(text: String) {
+                bubble().text = text
+                idleMic()
+                submit(text, bubbleShown = true, fromVoice = true)
+            }
+            override fun onListenError(message: String) {
+                live?.let { transcript.removeView(it) }
+                idleMic()
+                setStatus(if (auto) "" else message)
+                endVoiceSession()
+            }
+        }
+    }
+
+    private fun startListening(auto: Boolean = false) {
         if (busy) return
         if (!auth.isSignedIn) { setStatus("Sign in first."); return }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -408,35 +612,51 @@ class MainActivity : Activity() {
             return
         }
         voice.stopSpeaking()
-        micButton.text = "Listening... tap to cancel"
-        setStatus("Listening")
-        val live = addBubble("...", fromUser = true)
-        voice.listen(object : Voice.Listener {
-            override fun onPartial(text: String) { live.text = text }
-            override fun onFinal(text: String) {
-                live.text = text
-                micButton.text = "Tap to talk"
-                submit(text, bubbleShown = true)
-            }
-            override fun onListenError(message: String) {
-                transcript.removeView(live)
-                micButton.text = "Tap to talk"
-                setStatus(message)
-            }
-        })
+        voiceTurn = true
+        if (visible) VoiceSessionService.start(this)
+        micButton.text = if (voice.usingWhisper) "Listening... tap when done" else "Listening... tap to cancel"
+        setStatus(if (auto) "Listening for a follow-up" else "Listening")
+        voice.listen(requestListener(auto))
+    }
+
+    /** Ends the voice conversation: releases the background microphone. */
+    private fun endVoiceSession() {
+        if (busy) return
+        voiceTurn = false
+        VoiceSessionService.stop(this)
+    }
+
+    private fun speakAnswer(text: String) {
+        if (!speakReplies) {
+            if (handsFree && voiceTurn) startListening(auto = true) else endVoiceSession()
+            return
+        }
+        micButton.text = "Tap to interrupt"
+        voice.speak(text,
+            interrupt = if (voiceTurn) requestListener(auto = false) else null,
+            onInterrupted = {
+                micButton.text = if (voice.usingWhisper) "Listening... tap when done" else "Listening... tap to cancel"
+                setStatus("Listening")
+            },
+        ) {
+            idleMic()
+            if (handsFree && voiceTurn) startListening(auto = true) else endVoiceSession()
+        }
     }
 
     private fun submitTyped() {
         val text = input.text.toString().trim()
         if (text.isEmpty()) return
         input.setText("")
-        submit(text, bubbleShown = false)
+        voiceTurn = false
+        submit(text, bubbleShown = false, fromVoice = false)
     }
 
-    private fun submit(text: String, bubbleShown: Boolean) {
+    private fun submit(text: String, bubbleShown: Boolean, fromVoice: Boolean) {
         if (busy) return
         if (!auth.isSignedIn) { setStatus("Sign in first."); return }
         if (!bubbleShown) addBubble(text, fromUser = true)
+        Confirmations.voiceEnabled = fromVoice
         busy = true
         stopButton.visibility = View.VISIBLE
         micButton.isEnabled = false
@@ -446,19 +666,22 @@ class MainActivity : Activity() {
                 override fun onStep(text: String) = runOnUiThread {
                     setStatus(text)
                     addBubble(text, system = true)
+                    // While the agent works in another app, show progress and a Stop button over it.
+                    if (!visible) AgentAccessibilityService.instance?.overlay?.showStatus(text) { stopEverything() }
                 }
 
                 override fun onAnswer(text: String) = runOnUiThread {
                     finishRun()
                     addBubble(text)
                     agent.lastTaskId?.let { addFeedback(it) }
-                    if (speakReplies) voice.speak(text)
+                    speakAnswer(text)
                 }
 
                 override fun onError(text: String) = runOnUiThread {
                     finishRun()
                     addBubble(text, system = true)
                     agent.lastTaskId?.let { addFeedback(it) }
+                    endVoiceSession()
                     refreshSetup()
                 }
             })
@@ -466,6 +689,7 @@ class MainActivity : Activity() {
     }
 
     private fun finishRun() {
+        AgentAccessibilityService.instance?.overlay?.hideStatus()
         busy = false
         stopButton.visibility = View.GONE
         micButton.isEnabled = true

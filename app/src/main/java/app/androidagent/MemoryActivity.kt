@@ -73,6 +73,35 @@ class MemoryActivity : Activity() {
                 }
             })
         }
+        col.addView(TextView(this).apply {
+            text = "Saved routes"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#1F1F1F"))
+            setPadding(0, pad, 0, 0)
+        })
+        col.addView(TextView(this).apply {
+            text = "Screen flows saved when you said a request worked. The agent replays them instead of tapping step by step. Tap one to delete it."
+            textSize = 12f
+            setTextColor(Color.GRAY)
+        })
+        val routes = store.routes()
+        if (routes.isEmpty()) col.addView(TextView(this).apply { text = "No saved routes yet."; setTextColor(Color.GRAY) })
+        routes.forEach { r ->
+            col.addView(TextView(this).apply {
+                text = "${r.request}\n${r.app} · worked ${r.ok} of ${r.ok + r.fail} · ${DateUtils.getRelativeTimeSpanString(r.lastUsed)}"
+                textSize = 15f
+                setTextColor(Color.parseColor("#1F1F1F"))
+                setPadding(0, pad / 2, 0, pad / 2)
+                setOnClickListener {
+                    AlertDialog.Builder(this@MemoryActivity)
+                        .setMessage("Delete this route?")
+                        .setPositiveButton("Delete") { _, _ -> store.deleteRoute(r.id); render() }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                }
+            })
+        }
         setContentView(ScrollView(this).apply { addView(col) })
     }
 }

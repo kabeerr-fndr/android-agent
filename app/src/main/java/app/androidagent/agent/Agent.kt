@@ -2,7 +2,11 @@ package app.androidagent.agent
 
 import android.os.Build
 import android.util.Log
+import app.androidagent.confirm.ConfirmResult
+import app.androidagent.confirm.Confirmations
 import app.androidagent.llm.ResponsesClient
+import app.androidagent.routes.RouteRecorder
+import app.androidagent.routes.RouteRunner
 import app.androidagent.store.ActionStatus
 import app.androidagent.store.Store
 import app.androidagent.tools.Tool
@@ -29,9 +33,37 @@ class Agent(
     private val history = mutableListOf<JSONObject>()
 
     @Volatile var cancelled = false
+        private set
 
     var lastTaskId: String? = null
         private set
+    private var lastRequest: String? = null
+    private var recorder = RouteRecorder()
+
+    /** Stops the current run, including a confirmation that's waiting for an answer. */
+    fun stop() {
+        cancelled = true
+        Confirmations.cancel()
+    }
+
+    /**
+     * Saves the last request's screen steps as a route, after the user said it worked.
+     * Returns a short note for the user, or null when there was nothing worth saving.
+     */
+    fun saveRoute(context: android.content.Context, taskId: String): String? {
+        if (taskId != lastTaskId || recorder.usedRoute) return null
+        val request = lastRequest ?: return null
+        val (steps, params) = recorder.build(context, request) ?: return null
+        val first = steps.getJSONObject(0)
+        val pkg = first.optString("pkg").ifBlank { null }
+        val app = pkg?.let {
+            try { context.packageManager.getApplicationLabel(context.packageManager.getApplicationInfo(it, 0)).toString() }
+            catch (_: Exception) { it }
+        } ?: first.optString("target").substringBefore('_').replaceFirstChar { it.uppercase() }
+        store.addRoute(request, pkg ?: first.optString("target"), app, steps.toString(), params.toString())
+        recorder = RouteRecorder()
+        return "Saved as a route, so next time it'll be faster."
+    }
 
     fun reset() = history.clear()
 
@@ -39,6 +71,8 @@ class Agent(
         cancelled = false
         val taskId = UUID.randomUUID().toString()
         lastTaskId = taskId
+        lastRequest = request
+        recorder = RouteRecorder()
         store.startTask(taskId, request)
         Log.i(TAG, "request: $request")
         history += JSONObject().put("role", "user").put("content", request)
@@ -108,11 +142,31 @@ class Agent(
         }
         Log.i(TAG, "tool $name $argsText")
         listener.onStep(describe(name, argsText))
+        val args = try { JSONObject(argsText) } catch (_: Exception) { JSONObject() }
+        // If building the card fails, still ask with a plain card: a risky tool never runs unconfirmed.
+        val request = try { tool.confirm?.invoke(args) } catch (_: Exception) {
+            app.androidagent.confirm.ConfirmRequest("Allow ${describe(name, argsText)}?", argsText.take(500), "Allow")
+        }
+        if (request != null) {
+            listener.onStep("Waiting for your OK")
+            val answer = Confirmations.ask(request)
+            if (answer != ConfirmResult.APPROVED) {
+                val why = when (answer) {
+                    ConfirmResult.DECLINED -> "The user said no. Don't do it or retry it; ask what they'd like instead."
+                    ConfirmResult.TIMED_OUT -> "The user didn't answer the confirmation, so it wasn't done. Tell them."
+                    else -> "Couldn't ask the user to confirm (screen control is off and the app isn't open), so it wasn't done."
+                }
+                store.logAction(taskId, name, argsText, ActionStatus.DECLINED, answer.name.lowercase(), System.currentTimeMillis() - started)
+                return "[declined] $why"
+            }
+        }
+        recorder.before(name, args)
         val result = try {
-            tool.run(JSONObject(argsText))
+            tool.run(args)
         } catch (e: Exception) {
             app.androidagent.tools.ToolResult(ActionStatus.FAILED, "Error: ${e.message}")
         }
+        recorder.after(result.status)
         Log.i(TAG, "result $name ${result.status}: ${result.output.take(300).replace('\n', ' ')}")
         store.logAction(taskId, name, argsText, result.status, result.output.lineSequence().first(),
             System.currentTimeMillis() - started)
@@ -130,6 +184,8 @@ class Agent(
             "press" -> "Pressing ${a.optString("button")}"
             "wait" -> "Waiting"
             "remember" -> "Remembering that"
+            "run_route" -> "Replaying a saved route"
+            "app_action" -> "Opening ${a.optString("target").replace('_', ' ')}"
             "recall" -> "Checking memory"
             else -> name.replace('_', ' ').replaceFirstChar { it.uppercase() }
         }
@@ -162,7 +218,10 @@ class Agent(
 
     private fun instructions(available: List<Tool>): String {
         val now = ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm z"))
-        val memories = store.memories(limit = 40).joinToString("\n") { "- ${it.text}" }.ifBlank { "(none yet)" }
+        // Multi-line values keep the template's indent, so trimIndent() still strips it evenly.
+        val pad = "\n            "
+        val memories = store.memories(limit = 40).joinToString(pad) { "- ${it.text}" }.ifBlank { "(none yet)" }
+        val routes = RouteRunner.describe(store).replace("\n", pad)
         return """
             You are Android Agent, a voice assistant that acts on the user's Android phone (${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}).
             Now: $now.
@@ -172,8 +231,8 @@ class Agent(
             - For WhatsApp messages always use find_contact then whatsapp_message. Only fall back to screen control if that fails.
             - When using screen control, don't give up after one tap: check the new screen, and if it isn't what you expected, press back and try another element.
             - For anything else, use open_app, then read the screen and use tap, type_text, scroll and press. Element ids change after every screen change, so use the ids from the latest screen text.
-            - Tool results start with [verified], [dispatched] or [failed]. Dispatched means Android accepted it but the effect wasn't confirmed. If something failed, try another way once, then tell the user.
-            - Before sending a message or email, placing a call, deleting anything, buying anything or changing an account, say exactly what you'll do and ask the user to confirm, unless their request already clearly told you to do that exact thing.
+            - Tool results start with [verified], [dispatched], [failed] or [declined]. Dispatched means Android accepted it but the effect wasn't confirmed. If something failed, try another way once, then tell the user.
+            - Risky actions (sending, calling, paying, deleting, posting, tapping Send or Buy) show the user a confirmation card automatically. Don't ask for confirmation in chat first: call the tool with the exact final content and the card asks them. A [declined] result means they said no: stop and don't retry. Pass the person's name to call and whatsapp_message so the card shows who it's for.
             - Never enter passwords, payment details or one-time codes. Ask the user to do it.
             - Save lasting facts and preferences the user shares with remember. Use recall when a request depends on something about the user.
 
@@ -181,14 +240,18 @@ class Agent(
             - Your answers are spoken aloud. Keep them to one or two short sentences, in plain words, with no markdown, lists or emoji.
             - Report what you did and anything the user still needs to do.
 
+            Saved routes (screen flows that worked before; replay with run_route when a request matches one, changing the values):
+            $routes
+            - For searches and profiles in Spotify, YouTube, Instagram, Telegram, X, Play Store, Amazon, Flipkart and Maps, use app_action instead of opening the app and tapping.
+
             Connected services: ${connectedServices(available)}
             - Use connector tools (names starting with mcp_) for email and other online services when they are connected. They are reliable and work in the background.
             - Gmail connector tools can search, read and draft email, but not send it. After drafting, tell the user the draft is in Gmail.
             - For calendar questions use calendar_events and calendar_add_event (they work on the phone's synced calendars).
             - For rides, use uber_ride. It opens Uber with the destination set; the user picks the ride and confirms the fare.
-            - For "what did X say", "any new messages" or summaries of recent messages, use read_notifications first. To reply, use reply_to_notification with the key it returned, after the user confirms the text.
+            - For "what did X say", "any new messages" or summaries of recent messages, use read_notifications first. To reply, use reply_to_notification with the key it returned.
             - For "where am I" or anything near the user, use get_location.
-            - For UPI payments use upi_pay. Always say the payee and amount and get a clear yes first. The user picks their UPI app and enters their own PIN; never say the payment is done until they confirm it.
+            - For UPI payments use upi_pay. The user picks their UPI app and enters their own PIN; never say the payment is done until they confirm it.
             - For food, use zomato to open a search. The user picks the order and pays themselves. Never place or pay for an order.
             - Google Maps, Drive, Notion, GitHub and Slack connector tools, when connected, are better than screen control for those services.
 

@@ -7,7 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 
 /** On-device store for long-term memory and the action reliability log. */
 class Store private constructor(context: Context) :
-    SQLiteOpenHelper(context, "agent.db", null, 2) {
+    SQLiteOpenHelper(context, "agent.db", null, 3) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -29,6 +29,7 @@ class Store private constructor(context: Context) :
                 created_at INTEGER NOT NULL)"""
         )
         createNotifications(db)
+        createRoutes(db)
         db.execSQL(
             """CREATE TABLE task_log(
                 id TEXT PRIMARY KEY,
@@ -41,6 +42,58 @@ class Store private constructor(context: Context) :
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) createNotifications(db)
+        if (oldVersion < 3) createRoutes(db)
+    }
+
+    private fun createRoutes(db: SQLiteDatabase) {
+        db.execSQL(
+            """CREATE TABLE IF NOT EXISTS routes(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request TEXT NOT NULL,
+                package TEXT NOT NULL,
+                app TEXT NOT NULL,
+                steps TEXT NOT NULL,
+                params TEXT NOT NULL,
+                ok INTEGER NOT NULL DEFAULT 0,
+                fail INTEGER NOT NULL DEFAULT 0,
+                last_used INTEGER NOT NULL,
+                created_at INTEGER NOT NULL)"""
+        )
+    }
+
+    /** A recorded screen flow, replayed without a model call per step. [steps] and [params] are JSON arrays. */
+    data class RouteRow(
+        val id: Long, val request: String, val pkg: String, val app: String, val steps: String, val params: String,
+        val ok: Int, val fail: Int, val lastUsed: Long,
+    )
+
+    fun addRoute(request: String, pkg: String, app: String, steps: String, params: String): Long {
+        val now = System.currentTimeMillis()
+        return writableDatabase.insert("routes", null, ContentValues().apply {
+            put("request", request); put("package", pkg); put("app", app); put("steps", steps); put("params", params)
+            put("ok", 1); put("last_used", now); put("created_at", now)
+        })
+    }
+
+    fun routes(limit: Int = 50): List<RouteRow> =
+        readableDatabase.query("routes", arrayOf("id", "request", "package", "app", "steps", "params", "ok", "fail", "last_used"),
+            null, null, null, null, "last_used DESC", limit.toString()).use { c ->
+            val out = mutableListOf<RouteRow>()
+            while (c.moveToNext()) out += RouteRow(c.getLong(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4),
+                c.getString(5), c.getInt(6), c.getInt(7), c.getLong(8))
+            out
+        }
+
+    fun route(id: Long): RouteRow? = routes(500).firstOrNull { it.id == id }
+
+    fun recordRouteRun(id: Long, worked: Boolean) {
+        writableDatabase.execSQL(
+            "UPDATE routes SET ${if (worked) "ok = ok + 1" else "fail = fail + 1"}, last_used = ? WHERE id = ?",
+            arrayOf(System.currentTimeMillis(), id))
+    }
+
+    fun deleteRoute(id: Long) {
+        writableDatabase.delete("routes", "id = ?", arrayOf(id.toString()))
     }
 
     private fun createNotifications(db: SQLiteDatabase) {
@@ -87,6 +140,12 @@ class Store private constructor(context: Context) :
             return out
         }
     }
+
+    fun notificationByKey(key: String): NotificationRow? =
+        readableDatabase.query("notification_log", null, "key = ?", arrayOf(key), null, null, "posted_at DESC", "1").use { c ->
+            if (c.moveToFirst()) NotificationRow(c.getLong(0), c.getString(1), c.getString(2), c.getString(3),
+                c.getString(4), c.getString(5), c.getInt(6) == 1, c.getLong(7)) else null
+        }
 
     fun clearNotifications() {
         writableDatabase.delete("notification_log", null, null)
@@ -205,5 +264,6 @@ class Store private constructor(context: Context) :
  * DISPATCHED: Android accepted the action (intent started, gesture performed).
  * VERIFIED: a post-check confirmed the effect.
  * FAILED: the action could not be performed.
+ * DECLINED: the user said no on the confirmation card, so it wasn't attempted.
  */
-enum class ActionStatus { DISPATCHED, VERIFIED, FAILED }
+enum class ActionStatus { DISPATCHED, VERIFIED, FAILED, DECLINED }

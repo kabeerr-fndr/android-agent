@@ -35,7 +35,9 @@ No credentials, personal messages, tokens or device data belong in this reposito
 The `app/` module is a native Android app (Kotlin, no third-party libraries, minSdk 31):
 
 - **Sign in with ChatGPT** (OAuth with PKCE and a loopback redirect on `127.0.0.1`), or an OpenAI API key as a fallback.
-- **Voice:** Android's on-device speech recognizer and text-to-speech.
+- **Voice:** speech to text with an optional on-device Whisper model (whisper.cpp, about 57 MB, downloaded from Settings), or Android's own recognizer. Text to speech on the phone. Hands-free mode keeps listening after each reply; tap (or, in beta, just talk) to interrupt a reply.
+- **Confirmations:** sending, calling, paying, deleting, posting and taps on buttons like Send or Buy stop at a confirmation card drawn over whatever app is open. Answer by tapping or by saying yes or no. Enforced in code, not left to the model.
+- **Saved routes:** when you mark a request as worked, its screen steps are saved with element selectors and replayed next time without a model call per step. Deep links jump straight into Spotify, YouTube, Instagram, Telegram, X, Play Store, Amazon, Flipkart, Maps and the camera.
 - **Agent loop:** Responses API with function tools. Direct tools first (alarm, timer, call, SMS, email, maps, web, calendar, settings, flashlight, media), then screen control through an Accessibility service (read screen, tap, type, scroll, system buttons).
 - **Connectors:** a built-in MCP client (Streamable HTTP, OAuth with discovery and dynamic registration, or an API key/token header). Presets: Gmail and Google Drive (Google's official MCP servers, your own Google Cloud OAuth client), Google Maps (API key), Notion, GitHub (personal access token) and Slack (your own Slack app). Any other remote MCP server can be added by URL. Zomato's MCP server only accepts approved apps, so it isn't a preset.
 - **On-device integrations:** calendar read/add/delete through Android's calendar provider, WhatsApp messages through WhatsApp's link plus auto-Send, Uber rides through Uber's deep link, notification reading and replies (kept on the phone for 7 days), current location, UPI payments through the `upi://pay` intent (you pick the UPI app and enter your PIN) and Zomato search.
@@ -44,7 +46,7 @@ The `app/` module is a native Android app (Kotlin, no third-party libraries, min
 
 ### Build
 
-Needs JDK 17 and the Android SDK (`platforms;android-36`). Put `sdk.dir=...` in `local.properties`. For a signed release build, add a `keystore.properties` (never committed) with `storeFile`, `storePassword`, `keyAlias` and `keyPassword`.
+Needs JDK 17 and the Android SDK (`platforms;android-36`, `ndk;29.0.14206865`, `cmake;3.31.6`). The build fetches whisper.cpp v1.9.6, pinned by hash, and builds it for arm64-v8a only. Put `sdk.dir=...` in `local.properties`. For a signed release build, add a `keystore.properties` (never committed) with `storeFile`, `storePassword`, `keyAlias` and `keyPassword`.
 
 ```bash
 ./gradlew :app:assembleRelease

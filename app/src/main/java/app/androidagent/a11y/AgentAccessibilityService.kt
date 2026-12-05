@@ -7,6 +7,7 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import app.androidagent.confirm.Confirmations
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -23,17 +24,28 @@ class AgentAccessibilityService : AccessibilityService() {
 
     private val nodes = mutableMapOf<Int, AccessibilityNodeInfo>()
 
+    /** Status pill and confirmation cards drawn over other apps. Main thread only. */
+    var overlay: AgentOverlay? = null
+        private set
+
     override fun onServiceConnected() {
         instance = this
+        overlay = AgentOverlay(this).also { Confirmations.overlay = it }
+    }
+
+    private fun release() {
+        if (instance === this) instance = null
+        overlay?.let { if (Confirmations.overlay === it) Confirmations.overlay = null; it.destroy() }
+        overlay = null
     }
 
     override fun onDestroy() {
-        if (instance === this) instance = null
+        release()
         super.onDestroy()
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
-        if (instance === this) instance = null
+        release()
         return super.onUnbind(intent)
     }
 
@@ -134,8 +146,100 @@ class AgentAccessibilityService : AccessibilityService() {
     @Synchronized
     fun node(id: Int): AccessibilityNodeInfo? = nodes[id]?.takeIf { it.refresh() }
 
-    fun tap(id: Int): Boolean {
-        val n = node(id) ?: return false
+    /** What an element says: its own text and description, or the text inside it. Used to spot risky taps. */
+    fun labelOf(id: Int): String? = node(id)?.let { labelOf(it) }
+
+    fun labelOf(n: AccessibilityNodeInfo): String {
+        val own = listOfNotNull(n.text?.toString(), n.contentDescription?.toString()).map { it.trim() }.filter { it.isNotEmpty() }
+        if (own.isNotEmpty()) return own.distinct().joinToString(" | ")
+        val inner = mutableListOf<String>()
+        fun collect(c: AccessibilityNodeInfo, depth: Int) {
+            if (inner.size >= 3 || depth > 4) return
+            for (i in 0 until c.childCount) {
+                val ch = c.getChild(i) ?: continue
+                listOfNotNull(ch.text?.toString(), ch.contentDescription?.toString()).map { it.trim() }
+                    .filter { it.isNotEmpty() }.forEach { inner += it }
+                collect(ch, depth + 1)
+                recycle(ch)
+            }
+        }
+        collect(n, 0)
+        return inner.distinct().joinToString(" · ").ifEmpty { n.viewIdResourceName?.substringAfter(":id/").orEmpty() }
+    }
+
+    fun foregroundAppLabel(): String? = foregroundPackage?.let { pkg ->
+        try {
+            packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** A stable description of an element, to find it again on a later visit to the same screen. */
+    fun selectorOf(id: Int): org.json.JSONObject? {
+        val n = node(id) ?: return null
+        return org.json.JSONObject()
+            .put("vid", n.viewIdResourceName?.substringAfter(":id/").orEmpty())
+            .put("label", labelOf(n).take(120))
+            .put("hint", n.hintText?.toString()?.take(60).orEmpty())
+            .put("cls", n.className?.toString()?.substringAfterLast('.').orEmpty())
+    }
+
+    /**
+     * Finds the actionable element that best matches a selector from [selectorOf]. The label must match when the
+     * selector has one; the view id must match when it has no label.
+     */
+    fun findBySelector(sel: org.json.JSONObject, editable: Boolean): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        val vid = sel.optString("vid")
+        val label = sel.optString("label").lowercase()
+        val hint = sel.optString("hint").lowercase()
+        val cls = sel.optString("cls")
+        var best: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        val seen = mutableListOf<AccessibilityNodeInfo>()
+        fun visit(n: AccessibilityNodeInfo, depth: Int) {
+            seen += n
+            if (depth > 40 || !n.isVisibleToUser) return
+            val ok = if (editable) n.isEditable else (n.isClickable || n.isCheckable)
+            if (ok && n.isEnabled) {
+                val nVid = n.viewIdResourceName?.substringAfter(":id/").orEmpty()
+                val nLabel = labelOf(n).lowercase()
+                var score = 0
+                val vidMatch = vid.isNotEmpty() && nVid == vid
+                val labelMatch = when {
+                    label.isEmpty() -> null
+                    nLabel == label -> 4
+                    nLabel.contains(label) || (nLabel.isNotEmpty() && label.contains(nLabel)) -> 2
+                    else -> 0
+                }
+                if (vidMatch) score += 3
+                if (labelMatch != null) score += labelMatch
+                if (editable && hint.isNotEmpty() && n.hintText?.toString()?.lowercase() == hint) score += 2
+                if (cls.isNotEmpty() && n.className?.toString()?.endsWith(cls) == true) score += 1
+                val valid = when {
+                    editable -> vidMatch || score >= 2 || label.isEmpty() && vid.isEmpty()
+                    labelMatch != null -> labelMatch > 0
+                    else -> vidMatch
+                }
+                if (valid && score > bestScore) { best = n; bestScore = score }
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { visit(it, depth + 1) }
+        }
+        visit(root, 0)
+        seen.forEach { if (it !== best) recycle(it) }
+        return best
+    }
+
+    /** Android 12 pools node objects and runs out if they aren't returned; Android 13+ ignores this. */
+    private fun recycle(n: AccessibilityNodeInfo) {
+        @Suppress("DEPRECATION")
+        if (android.os.Build.VERSION.SDK_INT < 33) n.recycle()
+    }
+
+    fun tap(id: Int): Boolean = node(id)?.let { tapNode(it) } ?: false
+
+    fun tapNode(n: AccessibilityNodeInfo): Boolean {
         var cur: AccessibilityNodeInfo? = n
         while (cur != null) {
             if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
@@ -145,8 +249,9 @@ class AgentAccessibilityService : AccessibilityService() {
         return gestureTap(r.exactCenterX(), r.exactCenterY())
     }
 
-    fun typeText(id: Int, text: String): Boolean {
-        val n = node(id) ?: return false
+    fun typeText(id: Int, text: String): Boolean = node(id)?.let { setText(it, text) } ?: false
+
+    fun setText(n: AccessibilityNodeInfo, text: String): Boolean {
         if (!n.isFocused) n.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
