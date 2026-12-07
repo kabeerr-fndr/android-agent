@@ -480,6 +480,7 @@ class MainActivity : Activity() {
             whisperLabel,
             if (handsFree) "Hands-free conversation: on" else "Hands-free conversation: off",
             if (voice.interruptByVoice) "Interrupt by talking (beta): on" else "Interrupt by talking (beta): off",
+            "Hidden screen test (Shizuku, experimental)",
             "Sign out",
         )
         AlertDialog.Builder(this)
@@ -507,7 +508,8 @@ class MainActivity : Activity() {
                         prefs.edit().putBoolean("interrupt_by_voice", voice.interruptByVoice).apply()
                         setStatus(if (voice.interruptByVoice) "Talk over my replies to interrupt" else "Interrupt by talking off. Tap the button to interrupt")
                     }
-                    5 -> { auth.signOut(); llm.model = null; agent.reset(); refreshSetup() }
+                    5 -> startActivity(Intent(this, app.androidagent.hidden.HiddenScreenLabActivity::class.java))
+                    6 -> { auth.signOut(); llm.model = null; agent.reset(); refreshSetup() }
                 }
             }
             .show()

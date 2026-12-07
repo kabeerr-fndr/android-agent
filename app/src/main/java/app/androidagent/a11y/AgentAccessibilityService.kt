@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import app.androidagent.confirm.Confirmations
@@ -64,9 +65,9 @@ class AgentAccessibilityService : AccessibilityService() {
      * element is listed without an id.
      */
     @Synchronized
-    fun readScreen(maxChars: Int = 7000): String {
+    fun readScreen(maxChars: Int = 7000, displayId: Int = Display.DEFAULT_DISPLAY): String {
         nodes.clear()
-        val root = rootInActiveWindow ?: return "Screen unavailable (locked, or no window has focus)."
+        val root = rootOnDisplay(displayId) ?: return "Screen unavailable (locked, or no window has focus)."
         val sb = StringBuilder("App: ${root.packageName}\n")
         var next = 1
 
@@ -125,8 +126,8 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     /** Finds a visible clickable element by resource id suffix or content description, without re-reading the screen. */
-    fun findClickable(viewIds: List<String>, descriptions: List<String>): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
+    fun findClickable(viewIds: List<String>, descriptions: List<String>, displayId: Int = Display.DEFAULT_DISPLAY): AccessibilityNodeInfo? {
+        val root = rootOnDisplay(displayId) ?: return null
         fun search(n: AccessibilityNodeInfo): AccessibilityNodeInfo? {
             if (n.isVisibleToUser && n.isEnabled) {
                 val vid = n.viewIdResourceName?.substringAfter(":id/")
@@ -141,6 +142,40 @@ class AgentAccessibilityService : AccessibilityService() {
             return null
         }
         return search(root)
+    }
+
+    /**
+     * The app window on a display. The main display uses the focused window; other displays (like a hidden
+     * virtual one) use their topmost app window, since they never have input focus.
+     */
+    fun rootOnDisplay(displayId: Int): AccessibilityNodeInfo? {
+        if (displayId == Display.DEFAULT_DISPLAY) return rootInActiveWindow
+        val windows = try { windowsOnAllDisplays.get(displayId) } catch (_: Exception) { null } ?: return null
+        val apps = windows.filter { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+        return (apps.firstOrNull { it.isActive } ?: apps.firstOrNull())?.root
+    }
+
+    /** Display ids the accessibility service can currently see windows on. */
+    fun visibleDisplays(): List<Int> = try {
+        val all = windowsOnAllDisplays
+        (0 until all.size()).map { all.keyAt(it) }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    /** Swipe on a specific display (API 30+), to check gestures reach a hidden display. */
+    fun swipeOnDisplay(displayId: Int, x1: Float, y1: Float, x2: Float, y2: Float): Boolean {
+        val stroke = GestureDescription.StrokeDescription(Path().apply { moveTo(x1, y1); lineTo(x2, y2) }, 0, 350)
+        val latch = CountDownLatch(1)
+        var ok = false
+        val started = dispatchGesture(GestureDescription.Builder().addStroke(stroke).setDisplayId(displayId).build(),
+            object : GestureResultCallback() {
+                override fun onCompleted(g: GestureDescription?) { ok = true; latch.countDown() }
+                override fun onCancelled(g: GestureDescription?) { latch.countDown() }
+            }, null)
+        if (!started) return false
+        latch.await(2, TimeUnit.SECONDS)
+        return ok
     }
 
     @Synchronized

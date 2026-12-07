@@ -93,6 +93,19 @@
                 android:value="Runs the assistant request the user just gave, so it finishes with the app closed or the phone locked" />
         </service>
 
+        <activity
+            android:name=".hidden.HiddenScreenLabActivity"
+            android:exported="false"
+            android:label="Hidden screen test" />
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
         <receiver
             android:name=".runtime.NotificationActionReceiver"
             android:exported="false" />

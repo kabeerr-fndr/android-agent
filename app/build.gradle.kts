@@ -17,8 +17,8 @@ android {
         applicationId = "app.androidagent"
         minSdk = 31
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.5.0"
+        versionCode = 6
+        versionName = "0.5.1"
         ndk {
             // On-device speech to text is built for 64-bit ARM phones only.
             abiFilters += "arm64-v8a"
@@ -57,8 +57,18 @@ android {
         }
     }
 
+    buildFeatures {
+        aidl = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+}
+
+dependencies {
+    // Shizuku (MIT): runs the hidden-screen experiment with adb shell permissions, after the user enables it.
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
 }
